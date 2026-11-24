@@ -79,6 +79,66 @@ flowchart TD
 
 跨应用动作先在业务流程应用的本地事务内保存操作意图和待处理记录，再通过 HTTP 变更资源占用，确认结果后完成本地状态转换。审批未确认占用前显示为处理中，维修限制未确认建立前不能宣布进入维修中。请求超时不能当作远端未执行：使用来源 ID、操作版本和幂等键重试或查询结果，并由定时任务补处理未完成操作。资源应用保留来源版本及解除记录，防止撤销或验收后的旧请求重新建立限制。跨应用故障恢复测试是发布门禁。
 
+### 期末模块分工与需求追踪
+
+以下以 2026-11-24 的主分支 `9b243a6` 为基线。按职责定位需求、现有代码和回归测试。交互规则集中在[业务决策与验收](acceptance.md)，接口字段和错误码集中在[接口契约](api-contract.md)。本节表内编号沿用已有验收编号，D 的条目按职责命名。
+
+| 分工 | 维护范围 | 数据归属 |
+| --- | --- | --- |
+| M1 张子杨、程一帆 | 张子杨负责预约规则和运营数据，程一帆负责交互和浏览器验收 | `resource` 中的预约、时段占用、违约和预约通知 |
+| M2 乔梦涵、杨臻 | 乔梦涵负责审批状态及迁移，杨臻负责页面、权限和验收 | `workflow` 中的教室申请、审批历史和审批期限 |
+| M3 宋诺金、郭威 | 宋诺金负责工单业务，郭威负责资源联动协议、故障恢复和发布 | `workflow` 中的工单、处理期限、升级、处理历史和评价 |
+| 公共层 D 郭威牵头 | 账号与空间、统一占用裁决、跨应用接口、数据库迁移和发布 | 账号、空间与限制由 `resource` 写入，待同步命令由 `workflow` 写入，发布记录由服务器保存 |
+
+#### M1 座位预约
+
+| 需求与验收结果 | 当前实现入口 | 必跑回归 |
+| --- | --- | --- |
+| T01、T02、T10、T14。按时段和插座查询。提交时重新校验院系、整点、开放时间、30 天及单次时长上限。同一用户的有效预约互斥。同座位同一时段的并发请求只能成功一次。 | [Seats.vue](../frontend/src/pages/Seats.vue) 发出查询和预约。[ResourceService](../backend/resource-app/src/main/java/cn/campus/resource/ResourceService.java) 的 `availability`、`reserve` 裁决，`TimeRules` 提供时间规则。 | [资源集成测试](../backend/resource-app/src/test/java/cn/campus/resource/ResourceIntegrationTest.java)、[系统 HTTP 预约与审批竞争](../tests/test_system_http.py) |
+| T06、T07。本人可取消有效预约。签到窗口为开始前 15 分钟至开始后 15 分钟，含起点、排除终点。超时释放座位且只记一次违约。维修覆盖截止时间时记维修取消。 | [Bookings.vue](../frontend/src/pages/Bookings.vue) 展示个人状态。[TimeoutScanner](../backend/resource-app/src/main/java/cn/campus/resource/TimeoutScanner.java) 触发扫描，资源应用事务负责状态、占用和违约。 | [时间规则测试](../backend/resource-app/src/test/java/cn/campus/resource/TimeRulesTest.java)、[浏览器三条主流程](../frontend/e2e/flows.spec.ts) |
+| M1-F01。只复用本人历史预约，重新选时段，经过普通预约的全部校验。 | [ResourceService](../backend/resource-app/src/main/java/cn/campus/resource/ResourceService.java) 的 `reuse` 读取原座位并复用预约规则。[Bookings.vue](../frontend/src/pages/Bookings.vue) 处理确认和失败反馈。 | [真实浏览器复用与越权](../frontend/e2e/m1-live.spec.ts)、[资源集成测试](../backend/resource-app/src/test/java/cn/campus/resource/ResourceIntegrationTest.java) |
+| M1-F02、F03。本人查看通知，管理员按教室和统计时间查看聚合数据。现有两个通知接口和两套统计口径分别维护。站内事件已实现，真实外部送达仍待验收。 | [ResourceController](../backend/resource-app/src/main/java/cn/campus/resource/ResourceController.java) 和 [ReservationStatistics](../backend/resource-app/src/main/java/cn/campus/resource/ReservationStatistics.java) 提供查询。[Statistics.vue](../frontend/src/pages/Statistics.vue) 展示自然日统计。 | [统计计算测试](../backend/resource-app/src/test/java/cn/campus/resource/ReservationStatisticsTest.java)、[M1 浏览器筛选与状态反馈](../frontend/e2e/m1-fixture.spec.ts) |
+
+#### M2 整教室审批
+
+| 需求与验收结果 | 当前实现入口 | 必跑回归 |
+| --- | --- | --- |
+| T22、T26。新申请默认经过院系初审和资源终审。初审推进节点，终审确认后才占用教室。退回、重提和驳回按节点权限执行。旧单级申请沿用历史流程。 | [Applications.vue](../frontend/src/pages/Applications.vue) 消费后端策略。[WorkflowService](../backend/workflow-app/src/main/java/cn/campus/workflow/WorkflowService.java) 的 `createApplication`、`applicationAction` 执行流转，[ApprovalPolicy](../backend/workflow-app/src/main/java/cn/campus/workflow/ApprovalPolicy.java) 管理审批范围。 | [多级审批集成测试](../backend/workflow-app/src/test/java/cn/campus/workflow/MultilevelApprovalIntegrationTest.java)、[真实浏览器权限与期限](../frontend/e2e/m2-live.spec.ts) |
+| T23、T24、T25。审核使用确认时的版本，过期版本拒绝。截止时间后停止审核，待审和退回可直接过期，终审同步中的申请先解除对应限制再确认过期。升级保留旧单。 | [ApplicationExpiryScanner](../backend/workflow-app/src/main/java/cn/campus/workflow/ApplicationExpiryScanner.java) 扫描期限，[WorkflowService](../backend/workflow-app/src/main/java/cn/campus/workflow/WorkflowService.java) 生成补偿命令，[流程 V3](../backend/workflow-app/src/main/resources/db/migration/V3__multilevel_approval.sql) 持久化节点、期限和历史。 | [多级审批旧库、冲突与补偿测试](../backend/workflow-app/src/test/java/cn/campus/workflow/MultilevelApprovalIntegrationTest.java)、[系统 HTTP 审批与重试](../tests/test_system_http.py) |
+
+#### M3 报修工单
+
+| 需求与验收结果 | 当前实现入口 | 必跑回归 |
+| --- | --- | --- |
+| M3-03、M3-04。报修后派单，改派校验原负责人和原因。仅当前维修员可开工和完工。开工建立维修限制，完工继续保留，返修返回维修中，验收只解除本工单。 | [Repairs.vue](../frontend/src/pages/Repairs.vue) 提交流转。[WorkflowService](../backend/workflow-app/src/main/java/cn/campus/workflow/WorkflowService.java) 的 `createRepair`、`assign`、`repairAction` 管理状态和历史。 | [流程集成测试](../backend/workflow-app/src/test/java/cn/campus/workflow/WorkflowIntegrationTest.java)、[真实 HTTP 多工单联动](../tests/test_system_http.py)、[浏览器维修闭环](../frontend/e2e/flows.spec.ts) |
+| M3-01。上报时保存期限，默认 24 小时。超期只产生一次管理员站内升级记录。升级不改变工单状态或教室限制。 | [RepairTimeoutPolicy](../backend/workflow-app/src/main/java/cn/campus/workflow/RepairTimeoutPolicy.java)、[RepairEscalationService](../backend/workflow-app/src/main/java/cn/campus/workflow/RepairEscalationService.java) 和 [RepairTimeoutScanner](../backend/workflow-app/src/main/java/cn/campus/workflow/RepairTimeoutScanner.java) 分别负责期限、升级和扫描。 | [流程集成测试](../backend/workflow-app/src/test/java/cn/campus/workflow/WorkflowIntegrationTest.java)、[真实进程重启恢复](../tests/test_network_recovery.py) |
+| M3-02。仅报修人能评价已验收工单，每单一次。仅报修人和管理员能查看评价。 | [RepairReviewService](../backend/workflow-app/src/main/java/cn/campus/workflow/RepairReviewService.java) 执行授权和写入，[流程 V7](../backend/workflow-app/src/main/resources/db/migration/V7__repair_reviews.sql) 保存评价并保证唯一。 | [评价权限与并发测试](../backend/workflow-app/src/test/java/cn/campus/workflow/WorkflowIntegrationTest.java)、[评价页面测试](../frontend/src/tests/repairs-review.test.ts) |
+
+#### 公共层 D 与发布工程
+
+| 需求与验收结果 | 当前实现入口 | 必跑回归 |
+| --- | --- | --- |
+| T08、T16 至 T21。登录、CSRF、院系、角色以服务端为准。停用账号或改权限后旧会话失效。教室与座位维护保护现有有效占用。 | [AuthController](../backend/resource-app/src/main/java/cn/campus/resource/AuthController.java)、[AccountService](../backend/resource-app/src/main/java/cn/campus/resource/AccountService.java)、[Sessions](../backend/resource-app/src/main/java/cn/campus/resource/Sessions.java) 和 [ResourceController](../backend/resource-app/src/main/java/cn/campus/resource/ResourceController.java) 下的管理路由。 | [账号集成测试](../backend/resource-app/src/test/java/cn/campus/resource/AccountIntegrationTest.java)、[数据库账号隔离](../tests/test_database_boundary.py) |
+| T02、T04、T05、T09、T15、M3-04。资源应用统一裁决冲突。流程应用保存待执行命令并重试。重复或过期命令不重复修改已确认的占用。 | [ResourceClient](../backend/workflow-app/src/main/java/cn/campus/workflow/ResourceClient.java) 调用 [InternalController](../backend/resource-app/src/main/java/cn/campus/resource/InternalController.java)。[OutboxProcessor](../backend/workflow-app/src/main/java/cn/campus/workflow/OutboxProcessor.java) 负责取出、重试及确认，`ResourceService.restriction` 负责按来源和版本变更。 | [真实 503、响应丢失、停用操作者及重启](../tests/test_network_recovery.py)、[同源版本和多来源隔离](../backend/resource-app/src/test/java/cn/campus/resource/ResourceIntegrationTest.java) |
+| T11、T25。空库可初始化，旧库升级保留数据，迁移记录与发布版本可追溯。 | [资源迁移](../backend/resource-app/src/main/resources/db/migration/)、[流程迁移](../backend/workflow-app/src/main/resources/db/migration/)。两应用使用各自的数据库账号。 | [旧库预约与通知保留](../backend/resource-app/src/test/java/cn/campus/resource/ResourceIntegrationTest.java)、[旧库申请保留](../backend/workflow-app/src/test/java/cn/campus/workflow/MultilevelApprovalIntegrationTest.java) |
+| 发布与回退。CI 验证后安装同一提交的制品。重复部署保留回退版本。公网检查成功后确认发布并保留 5 套应用镜像，保护当前、回退和容器引用版本。 | [CI](../.github/workflows/ci.yml)、[安装](../deploy/remote-install.sh)、[公网检查](../scripts/smoke-release.sh)、[版本确认和清理](../deploy/confirm-release.sh)、[回退](../scripts/rollback.sh)。 | [安装、重复部署与清理](../tests/test_remote_install.py)、[传输和公网失败](../tests/test_release_transport.py)、[云测试发布记录](https://github.com/NICERTYU/campus-resource-platform/actions/runs/45142345040)。生产审批和实际回退仍按[部署文档](deployment.md)实演。 |
+
+#### 维护时的职责与事务
+
+| 变更类型 | 由谁作最终决定 | 改动后必须同时检查 |
+| --- | --- | --- |
+| 审批或工单状态、节点权限 | M2/M3 各自的流程逻辑。前端负责显示服务端结果。 | 合法流转、越权、并发操作、旧记录兼容。涉及资源限制时补测另一应用状态。 |
+| 座位是否可预约、整室何时恢复 | 资源应用在教室锁保护下汇总预约、整室占用和维修来源。 | M1 与 M2 并发争抢、维修覆盖签到截止、两张工单只解除一张。 |
+| 远程确认、重试与补偿 | 流程应用保存命令意图，资源应用确认该来源的版本和状态。 | 两边最终状态、限制条数、同一请求编号、响应丢失后的恢复。 |
+
+典型的 M3 开工由三次提交组成。流程应用锁定工单并保存 `PROCESSING` 与待执行命令。资源应用收到 HTTP 命令后在本地事务中建立该工单的限制。流程应用确认返回的版本和状态后写入 `IN_PROGRESS`。响应丢失时以原版本重试。已经提交的相同命令只确认结果，新的变更按当前权限校验。这样可以分别从工单、命令和资源限制定位失败阶段。
+
+#### 优先改善的代码组织
+
+1. `WorkflowService` 同时承载审批和工单。建议先按已有接口拆出审批流转和工单流转，把各自的权限、状态和错误集中到对应模块。事务内保存命令、幂等结果及审计的规则由共享实现负责。验收以原 HTTP 路径、状态和错误响应一致为准，再跑两条真实联动链。
+2. `ResourceService` 同时承载预约、空间维护、通知和占用协议。可先分离只读统计及通知查询。后续调整占用写入时，保留预约、审批和维修共用的教室锁、冲突检查和事务顺序。用并发和超时回归证明拆分后的行为，再调整目录。
+3. 每项变更在 PR 中列出原验收编号、实现入口、影响的接口或数据，以及通过的测试。涉及共享接口或迁移时，与受影响的模块成员一起核对字段兼容、空库和旧库升级，再合并发布。
+
 ### HTTP 联动验收的技术基线
 
 任务书第 5 页已经明确要求实际演示模块 A 经网络调用模块 B；这一点不再是待确认事项。首版使用两个独立后端容器和真实 PostgreSQL 验证两条链：

@@ -224,6 +224,24 @@ class MarkdownScannerTests(unittest.TestCase):
 
 
 class DocumentationIntegrityTests(unittest.TestCase):
+    def test_current_module_map_links_to_code_and_regression_tests(self):
+        plan = PROJECT_ROOT / "docs" / "technical-plan.md"
+        content = plan.read_text(encoding="utf-8").split("### 期末模块分工与需求追踪\n", 1)
+        self.assertEqual(len(content), 2, "technical plan must include the current module map")
+        section = re.split(r"^#{1,3} ", content[1], maxsplit=1, flags=re.M)[0]
+        parts = re.split(r"^#### ([^\n]+)\n", section, flags=re.M)
+        modules = dict(zip(parts[1::2], parts[2::2]))
+        for heading in ("M1 座位预约", "M2 整教室审批", "M3 报修工单", "公共层 D 与发布工程"):
+            with self.subTest(module=heading):
+                self.assertIn(heading, modules)
+                paths = [local_target(link, plan, PROJECT_ROOT)
+                         for link in markdown_destinations(modules[heading])]
+                files = [path.relative_to(PROJECT_ROOT) for path in paths if path and path.is_file()]
+                self.assertTrue(any("main" in path.parts or path.parts[0] in ("deploy", "scripts")
+                                    for path in files), "module needs an implementation entry")
+                self.assertTrue(any({"test", "tests", "e2e"}.intersection(path.parts)
+                                    for path in files), "module needs executable regression evidence")
+
     def test_implementation_rules_and_acceptance_are_linked(self):
         decisions = PROJECT_ROOT / "docs" / "acceptance.md"
         contract = PROJECT_ROOT / "docs" / "api-contract.md"

@@ -2,33 +2,36 @@ package cn.campus.resource;
 
 import static cn.campus.resource.Models.*;
 
-import java.security.MessageDigest;
 import java.sql.*;
 import java.time.*;
 import java.util.*;
-import java.util.function.Supplier;
 import org.springframework.jdbc.core.*;
 import org.springframework.security.core.userdetails.UsernameNotFoundException;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
-import tools.jackson.databind.ObjectMapper;
 
 @Service
 class ResourceService {
   private final JdbcTemplate db;
   private final TransactionTemplate tx;
   private final Clock clock;
-  private final ObjectMapper json;
+  private final ClassroomOccupancy occupancy;
+  private final ResourceWrites writes;
   private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder();
 
   ResourceService(
-      JdbcTemplate db, PlatformTransactionManager manager, Clock clock, ObjectMapper json) {
+      JdbcTemplate db,
+      PlatformTransactionManager manager,
+      Clock clock,
+      ClassroomOccupancy occupancy,
+      ResourceWrites writes) {
     this.db = db;
     this.tx = new TransactionTemplate(manager);
     this.clock = clock;
-    this.json = json;
+    this.occupancy = occupancy;
+    this.writes = writes;
   }
 
   Instant now() {
@@ -193,117 +196,9 @@ class ResourceService {
             id));
   }
 
-  private void lockRoom(long id) {
-    if (db.queryForList("SELECT id FROM classrooms WHERE id=? FOR UPDATE", Long.class, id)
-        .isEmpty()) throw ApiError.missing();
-  }
-
-  private void advisory(String key) {
-    db.execute(
-        (ConnectionCallback<Void>)
-            c -> {
-              try (var s =
-                  c.prepareStatement("SELECT pg_advisory_xact_lock(hashtextextended(?,0))")) {
-                s.setString(1, key);
-                s.execute();
-              }
-              return null;
-            });
-  }
-
-  private void audit(Long actor, String action, String type, Long id, String requestId) {
-    db.update(
-        "INSERT INTO audit_logs(actor_id,action,object_type,object_id,request_id,created_at)"
-            + " VALUES(?,?,?,?,?,?)",
-        actor,
-        action,
-        type,
-        id,
-        requestId,
-        stamp(now()));
-  }
-
-  private String hash(Object body) {
-    try {
-      return HexFormat.of()
-          .formatHex(MessageDigest.getInstance("SHA-256").digest(json.writeValueAsBytes(body)));
-    } catch (Exception e) {
-      throw new IllegalStateException(e);
-    }
-  }
-
-  private Object mutate(
-      User actor, String action, String key, Object body, Supplier<Object> change) {
-    if (key != null && (key.isBlank() || key.length() > 150))
-      throw ApiError.bad("幂等键长度应为 1 至 150 字符");
-    return tx.execute(
-        status -> {
-          String digest = hash(body);
-          if (key != null) {
-            advisory("idempotency:" + actor.id() + ":" + action + ":" + key);
-            var results =
-                db.queryForList(
-                    "SELECT request_hash,result_json FROM idempotency_results WHERE user_id=? AND"
-                        + " action=? AND request_key=?",
-                    actor.id(),
-                    action,
-                    key);
-            if (!results.isEmpty()) {
-              if (!results.getFirst().get("request_hash").equals(digest))
-                throw new ApiError(409, "IDEMPOTENCY_CONFLICT", "同一幂等键不能用于不同请求");
-              try {
-                return json.readValue(
-                    results.getFirst().get("result_json").toString(), Object.class);
-              } catch (Exception e) {
-                throw new IllegalStateException(e);
-              }
-            }
-          }
-          Object result = change.get();
-          if (key != null && !(result instanceof ApiError)) {
-            try {
-              db.update(
-                  "INSERT INTO"
-                      + " idempotency_results(user_id,action,request_key,request_hash,result_json,created_at)"
-                      + " VALUES(?,?,?,?,?,?)",
-                  actor.id(),
-                  action,
-                  key,
-                  digest,
-                  json.writeValueAsString(result),
-                  stamp(now()));
-            } catch (tools.jackson.core.JacksonException e) {
-              throw new IllegalStateException(e);
-            }
-          }
-          return result;
-        });
-  }
-
   int maxHours() {
     return db.queryForObject(
         "SELECT max_reservation_hours FROM settings WHERE id=1", Integer.class);
-  }
-
-  private List<String> restrictionTypes(long room, OffsetDateTime start, OffsetDateTime end) {
-    return db.queryForList(
-        "SELECT DISTINCT source_type FROM restrictions WHERE classroom_id=? AND active AND"
-            + " start_time<? AND (end_time IS NULL OR end_time>?) ORDER BY source_type",
-        String.class,
-        room,
-        stamp(end),
-        stamp(start));
-  }
-
-  private boolean occupied(long seat, OffsetDateTime start, OffsetDateTime end) {
-    return db.queryForObject(
-        "SELECT EXISTS(SELECT 1 FROM reservations WHERE seat_id=? AND start_time<? AND end_time>?"
-            + " AND (status='CHECKED_IN' OR (status='PENDING' AND check_in_deadline>?)))",
-        Boolean.class,
-        seat,
-        stamp(end),
-        stamp(start),
-        stamp(now()));
   }
 
   List<Availability> availability(
@@ -312,13 +207,13 @@ class ResourceService {
     access(actor, room);
     TimeRules.reservation(start, end, maxHours(), now());
     TimeRules.opening(room, start, end);
-    List<String> roomTypes = restrictionTypes(roomId, start, end);
+    List<String> roomTypes = occupancy.restrictionTypes(roomId, start, end);
     return db.query(
         "SELECT * FROM seats WHERE classroom_id=? AND (?::boolean IS NULL OR has_power=?) ORDER BY"
             + " id LIMIT 200",
         (rs, n) -> {
           var types = new ArrayList<>(roomTypes);
-          boolean used = occupied(rs.getLong("id"), start, end);
+          boolean used = occupancy.occupied(rs.getLong("id"), start, end);
           if (used) types.add("M1");
           if (!rs.getBoolean("enabled")) types.add("DISABLED");
           return new Availability(
@@ -398,14 +293,14 @@ class ResourceService {
 
   Object reserve(User actor, ReserveRequest input, String key, String requestId) {
     if (!actor.has("STUDENT")) throw ApiError.forbidden();
-    return mutate(
+    return writes.mutate(
         actor,
         "reservation.create",
         key,
         input,
         () -> {
           Seat initial = seat(input.seatId());
-          lockRoom(initial.classroomId());
+          occupancy.lockRoom(initial.classroomId());
           sweepLocked(initial.classroomId(), requestId);
           db.queryForObject("SELECT id FROM users WHERE id=? FOR UPDATE", Long.class, actor.id());
           User current = user(actor.id());
@@ -415,8 +310,8 @@ class ResourceService {
           TimeRules.reservation(input.startTime(), input.endTime(), maxHours(), now());
           TimeRules.opening(room, input.startTime(), input.endTime());
           if (!target.enabled()) throw ApiError.conflict("座位已停用");
-          if (!restrictionTypes(room.id(), input.startTime(), input.endTime()).isEmpty()
-              || occupied(target.id(), input.startTime(), input.endTime()))
+          if (!occupancy.restrictionTypes(room.id(), input.startTime(), input.endTime()).isEmpty()
+              || occupancy.occupied(target.id(), input.startTime(), input.endTime()))
             throw ApiError.conflict("该座位在所选时段不可预约");
           boolean duplicate =
               db.queryForObject(
@@ -451,7 +346,7 @@ class ResourceService {
                 id);
           scheduleNotifications(
               current.id(), id, input.startTime().toInstant(), input.endTime().toInstant());
-          audit(actor.id(), "RESERVATION_CREATED", "reservation", id, requestId);
+          writes.audit(actor.id(), "RESERVATION_CREATED", "reservation", id, requestId);
           return reservation(id);
         });
   }
@@ -460,7 +355,7 @@ class ResourceService {
     require(actor, "STUDENT");
     if (input == null || input.startTime() == null || input.endTime() == null)
       throw ApiError.bad("请提供新的预约时段");
-    return mutate(
+    return writes.mutate(
         actor,
         "reservation.reuse:" + id,
         key,
@@ -500,14 +395,14 @@ class ResourceService {
   }
 
   Object cancel(User actor, long id, String key, String requestId) {
-    return mutate(
+    return writes.mutate(
         actor,
         "reservation.cancel:" + id,
         key,
         Map.of("id", id),
         () -> {
           Reservation initial = reservation(id);
-          lockRoom(initial.classroomId());
+          occupancy.lockRoom(initial.classroomId());
           own(actor, id);
           sweepLocked(initial.classroomId(), requestId);
           Reservation current = reservation(id);
@@ -517,7 +412,7 @@ class ResourceService {
           db.update(
               "UPDATE reservations SET status='CANCELLED',cancel_reason='USER' WHERE id=?", id);
           db.update("DELETE FROM seat_slots WHERE reservation_id=?", id);
-          audit(actor.id(), "RESERVATION_CANCELLED", "reservation", id, requestId);
+          writes.audit(actor.id(), "RESERVATION_CANCELLED", "reservation", id, requestId);
           return reservation(id);
         });
   }
@@ -525,14 +420,14 @@ class ResourceService {
   Object checkIn(User actor, long id, String code, String key, String requestId) {
     if (code == null || !code.matches("[0-9]{6}")) throw ApiError.bad("签到码必须为六位数字");
     Object result =
-        mutate(
+        writes.mutate(
             actor,
             "reservation.checkin:" + id,
             key,
-            Map.of("id", id, "codeHash", hash(code)),
+            Map.of("id", id, "codeHash", writes.hash(code)),
             () -> {
               Reservation initial = reservation(id);
-              lockRoom(initial.classroomId());
+              occupancy.lockRoom(initial.classroomId());
               own(actor, id);
               sweepLocked(initial.classroomId(), requestId);
               Reservation current = reservation(id);
@@ -581,7 +476,7 @@ class ResourceService {
                   stamp(now()),
                   id);
               db.update("DELETE FROM check_in_attempts WHERE reservation_id=?", id);
-              audit(actor.id(), "RESERVATION_CHECKED_IN", "reservation", id, requestId);
+              writes.audit(actor.id(), "RESERVATION_CHECKED_IN", "reservation", id, requestId);
               return reservation(id);
             });
     if (result instanceof ApiError error) throw error;
@@ -601,7 +496,7 @@ class ResourceService {
       try {
         tx.executeWithoutResult(
             status -> {
-              lockRoom(candidate.classroomId());
+              occupancy.lockRoom(candidate.classroomId());
               expireLocked(reservation(candidate.id()), "timeout-scan");
             });
       } catch (Exception e) {
@@ -667,7 +562,8 @@ class ResourceService {
         offset);
   }
 
-  private void sweepLocked(long room, String requestId) {
+  // The caller holds the classroom lock inside its write transaction.
+  void sweepLocked(long room, String requestId) {
     var due =
         db.query(
             reservationQuery()
@@ -687,7 +583,7 @@ class ResourceService {
           "UPDATE reservations SET status='COMPLETED' WHERE id=? AND status='CHECKED_IN'",
           reservation.id());
       db.update("DELETE FROM seat_slots WHERE reservation_id=?", reservation.id());
-      audit(null, "RESERVATION_COMPLETED", "reservation", reservation.id(), requestId);
+      writes.audit(null, "RESERVATION_COMPLETED", "reservation", reservation.id(), requestId);
       return;
     }
     if (!reservation.status().equals("PENDING")
@@ -729,7 +625,7 @@ class ResourceService {
           stamp(now()),
           stamp(now()),
           reservation.id());
-    audit(
+    writes.audit(
         null,
         maintenance ? "RESERVATION_MAINTENANCE_CANCELLED" : "RESERVATION_NO_SHOW",
         "reservation",
@@ -871,126 +767,6 @@ class ResourceService {
         classroomId);
   }
 
-  RestrictionResult restriction(String type, long sourceId, RestrictionInput input) {
-    if (!List.of("M2", "M3").contains(type)
-        || sourceId <= 0
-        || input.version() <= 0
-        || input.startTime() == null
-        || input.requestId() == null
-        || !input.requestId().matches("[A-Za-z0-9._:-]{1,100}")) throw ApiError.bad("限制命令参数不正确");
-    if (type.equals("M2")) TimeRules.interval(input.startTime(), input.endTime());
-    else if (input.endTime() != null) throw ApiError.bad("维修限制的结束时间应为空");
-    return tx.execute(
-        status -> {
-          advisory("restriction:" + type + ":" + sourceId);
-          lockRoom(input.classroomId());
-          String digest =
-              hash(
-                  Arrays.asList(
-                      type,
-                      sourceId,
-                      input.version(),
-                      input.active(),
-                      input.classroomId(),
-                      input.startTime().toInstant(),
-                      input.endTime() == null ? null : input.endTime().toInstant(),
-                      input.actorId()));
-          var existing =
-              db.queryForList(
-                  "SELECT version,active,classroom_id,command_hash,start_time FROM restrictions"
-                      + " WHERE source_type=? AND source_id=?",
-                  type,
-                  sourceId);
-          var row = existing.isEmpty() ? null : existing.getFirst();
-          if (row != null
-              && ((Number) row.get("version")).longValue() == input.version()
-              && digest.equals(row.get("command_hash"))) {
-            // A committed command can lose its response. Acknowledging it performs no writes,
-            // even if the original actor's account has since changed.
-            return new RestrictionResult(input.version(), (Boolean) row.get("active"), false);
-          }
-          User actor = user(input.actorId());
-          if (type.equals("M2")) {
-            if (input.active()) require(actor, "ADMIN");
-            else if (!actor.has("APPLICANT") && !actor.has("ADMIN")) throw ApiError.forbidden();
-          } else if (!input.active()) require(actor, "ADMIN");
-          else if (!actor.has("TECHNICIAN") && !actor.has("ADMIN")) throw ApiError.forbidden();
-          if (row != null) {
-            long version = ((Number) row.get("version")).longValue();
-            if (((Number) row.get("classroom_id")).longValue() != input.classroomId())
-              throw ApiError.conflict("限制来源所属教室不能变更");
-            if (input.version() < version) {
-              sweepLocked(input.classroomId(), input.requestId());
-              return new RestrictionResult(version, (Boolean) row.get("active"), false);
-            }
-            if (input.version() == version)
-              throw new ApiError(409, "VERSION_CONFLICT", "同一版本参数不一致");
-          }
-          if (!type.equals("M3") || !input.active())
-            sweepLocked(input.classroomId(), input.requestId());
-          Classroom classroom = room(input.classroomId());
-          if (input.active() && type.equals("M2")) {
-            access(actor, classroom);
-            TimeRules.opening(classroom, input.startTime(), input.endTime());
-            if (input.endTime().toInstant().isBefore(now())) throw ApiError.conflict("申请时段已经结束");
-            boolean reservationConflict =
-                db.queryForObject(
-                    "SELECT EXISTS(SELECT 1 FROM reservations r JOIN seats s ON s.id=r.seat_id"
-                        + " WHERE s.classroom_id=? AND r.start_time<? AND r.end_time>? AND r.status"
-                        + " IN('PENDING','CHECKED_IN'))",
-                    Boolean.class,
-                    classroom.id(),
-                    stamp(input.endTime()),
-                    stamp(input.startTime()));
-            boolean restrictionConflict =
-                db.queryForObject(
-                    "SELECT EXISTS(SELECT 1 FROM restrictions WHERE classroom_id=? AND active AND"
-                        + " NOT(source_type=? AND source_id=?) AND start_time<? AND (end_time IS"
-                        + " NULL OR end_time>?))",
-                    Boolean.class,
-                    classroom.id(),
-                    type,
-                    sourceId,
-                    stamp(input.endTime()),
-                    stamp(input.startTime()));
-            if (reservationConflict || restrictionConflict)
-              throw ApiError.conflict("申请时段存在预约或教室限制");
-          }
-          Instant start =
-              type.equals("M3") && input.active() && existing.isEmpty()
-                  ? now()
-                  : input.startTime().toInstant();
-          if (type.equals("M3") && !existing.isEmpty())
-            start = ((Timestamp) existing.getFirst().get("start_time")).toInstant();
-          db.update(
-              "INSERT INTO"
-                  + " restrictions(source_type,source_id,version,active,classroom_id,start_time,end_time,command_hash,actor_id,request_id,updated_at,released_at)"
-                  + " VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(source_type,source_id) DO UPDATE"
-                  + " SET version=excluded.version,active=excluded.active,start_time=excluded.start_time,end_time=excluded.end_time,command_hash=excluded.command_hash,actor_id=excluded.actor_id,request_id=excluded.request_id,updated_at=excluded.updated_at,released_at=excluded.released_at",
-              type,
-              sourceId,
-              input.version(),
-              input.active(),
-              input.classroomId(),
-              stamp(start),
-              stamp(input.endTime()),
-              digest,
-              actor.id(),
-              input.requestId(),
-              stamp(now()),
-              input.active() ? null : stamp(now()));
-          if (type.equals("M3") && input.active())
-            sweepLocked(input.classroomId(), input.requestId());
-          audit(
-              actor.id(),
-              input.active() ? "RESTRICTION_ESTABLISHED" : "RESTRICTION_RELEASED",
-              type,
-              sourceId,
-              input.requestId());
-          return new RestrictionResult(input.version(), input.active(), true);
-        });
-  }
-
   Map<String, Integer> settings(User actor) {
     require(actor, "ADMIN");
     return Map.of("maxReservationHours", maxHours());
@@ -999,14 +775,14 @@ class ResourceService {
   Object updateSettings(User actor, int hours, String key, String requestId) {
     require(actor, "ADMIN");
     if (hours < 1 || hours > 12) throw ApiError.bad("时长上限应为 1 至 12 小时");
-    return mutate(
+    return writes.mutate(
         actor,
         "settings.update",
         key,
         Map.of("maxReservationHours", hours),
         () -> {
           db.update("UPDATE settings SET max_reservation_hours=? WHERE id=1", hours);
-          audit(actor.id(), "SETTINGS_UPDATED", "settings", 1L, requestId);
+          writes.audit(actor.id(), "SETTINGS_UPDATED", "settings", 1L, requestId);
           return settings(actor);
         });
   }
@@ -1034,7 +810,7 @@ class ResourceService {
   Object createRoom(User actor, ClassroomInput input, String key, String requestId) {
     require(actor, "ADMIN");
     validate(input);
-    return mutate(
+    return writes.mutate(
         actor,
         "classroom.create",
         key,
@@ -1053,37 +829,24 @@ class ResourceService {
                   input.openTime(),
                   input.closeTime(),
                   input.enabled());
-          audit(actor.id(), "CLASSROOM_CREATED", "classroom", id, requestId);
+          writes.audit(actor.id(), "CLASSROOM_CREATED", "classroom", id, requestId);
           return room(id);
         });
-  }
-
-  private boolean liveRecords(long room) {
-    return db.queryForObject(
-        "SELECT EXISTS(SELECT 1 FROM reservations r JOIN seats s ON s.id=r.seat_id WHERE"
-            + " s.classroom_id=? AND r.status IN('PENDING','CHECKED_IN') AND r.end_time>?) OR"
-            + " EXISTS(SELECT 1 FROM restrictions WHERE classroom_id=? AND active AND (end_time IS"
-            + " NULL OR end_time>?))",
-        Boolean.class,
-        room,
-        stamp(now()),
-        room,
-        stamp(now()));
   }
 
   Object updateRoom(User actor, long id, ClassroomInput input, String key, String requestId) {
     require(actor, "ADMIN");
     validate(input);
-    return mutate(
+    return writes.mutate(
         actor,
         "classroom.update:" + id,
         key,
         input,
         () -> {
-          lockRoom(id);
+          occupancy.lockRoom(id);
           sweepLocked(id, requestId);
           Classroom previous = room(id);
-          if (liveRecords(id)
+          if (occupancy.liveRecords(id)
               && (!input.enabled()
                   || !Objects.equals(previous.department(), input.department())
                   || !previous.openTime().equals(input.openTime())
@@ -1101,7 +864,7 @@ class ResourceService {
               input.closeTime(),
               input.enabled(),
               id);
-          audit(actor.id(), "CLASSROOM_UPDATED", "classroom", id, requestId);
+          writes.audit(actor.id(), "CLASSROOM_UPDATED", "classroom", id, requestId);
           return room(id);
         });
   }
@@ -1109,13 +872,13 @@ class ResourceService {
   Object createSeat(User actor, long room, SeatInput input, String key, String requestId) {
     require(actor, "ADMIN");
     validate(input);
-    return mutate(
+    return writes.mutate(
         actor,
         "seat.create:" + room,
         key,
         input,
         () -> {
-          lockRoom(room);
+          occupancy.lockRoom(room);
           long id =
               db.queryForObject(
                   "INSERT INTO seats(classroom_id,label,has_power,enabled) VALUES(?,?,?,?)"
@@ -1125,7 +888,7 @@ class ResourceService {
                   input.label(),
                   input.hasPower(),
                   input.enabled());
-          audit(actor.id(), "SEAT_CREATED", "seat", id, requestId);
+          writes.audit(actor.id(), "SEAT_CREATED", "seat", id, requestId);
           return seat(id);
         });
   }
@@ -1133,14 +896,14 @@ class ResourceService {
   Object updateSeat(User actor, long id, SeatInput input, String key, String requestId) {
     require(actor, "ADMIN");
     validate(input);
-    return mutate(
+    return writes.mutate(
         actor,
         "seat.update:" + id,
         key,
         input,
         () -> {
           Seat previous = seat(id);
-          lockRoom(previous.classroomId());
+          occupancy.lockRoom(previous.classroomId());
           sweepLocked(previous.classroomId(), requestId);
           if (!input.enabled()
               && db.queryForObject(
@@ -1155,7 +918,7 @@ class ResourceService {
               input.hasPower(),
               input.enabled(),
               id);
-          audit(actor.id(), "SEAT_UPDATED", "seat", id, requestId);
+          writes.audit(actor.id(), "SEAT_UPDATED", "seat", id, requestId);
           return seat(id);
         });
   }
@@ -1179,13 +942,13 @@ class ResourceService {
   Object updateCode(User actor, long room, String code, String key, String requestId) {
     require(actor, "ADMIN");
     if (code == null || !code.matches("[0-9]{6}")) throw ApiError.bad("签到码必须为六位数字");
-    return mutate(
+    return writes.mutate(
         actor,
         "checkin-code.update:" + room,
         key,
-        Map.of("codeHash", hash(code)),
+        Map.of("codeHash", writes.hash(code)),
         () -> {
-          lockRoom(room);
+          occupancy.lockRoom(room);
           LocalDate today = now().atZone(TimeRules.CAMPUS).toLocalDate();
           db.update(
               "INSERT INTO check_in_codes(classroom_id,campus_date,code_hash) VALUES(?,?,?) ON"
@@ -1194,7 +957,7 @@ class ResourceService {
               room,
               today,
               passwords.encode(code));
-          audit(actor.id(), "CHECK_IN_CODE_UPDATED", "classroom", room, requestId);
+          writes.audit(actor.id(), "CHECK_IN_CODE_UPDATED", "classroom", room, requestId);
           return Map.of("classroomId", room, "date", today);
         });
   }

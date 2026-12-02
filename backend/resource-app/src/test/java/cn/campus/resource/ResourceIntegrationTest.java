@@ -29,6 +29,7 @@ class ResourceIntegrationTest {
   final PostgreSQLContainer postgres = new TestPostgres();
   ConfigurableApplicationContext app;
   ResourceService service;
+  ResourceRestrictions restrictions;
   JdbcTemplate db;
   String base;
   final ObjectMapper json =
@@ -74,6 +75,7 @@ class ResourceIntegrationTest {
                 "--campus.module-key=" + MODULE_KEY,
                 "--campus.timeout-scan-ms=3600000");
     service = app.getBean(ResourceService.class);
+    restrictions = app.getBean(ResourceRestrictions.class);
     db = app.getBean(JdbcTemplate.class);
     base = "http://localhost:" + app.getEnvironment().getProperty("local.server.port");
   }
@@ -471,7 +473,7 @@ class ResourceIntegrationTest {
   @Test
   void maintenanceKeepsExistingBookingBlocksCheckInAndWaivesTimeoutViolation() {
     Reservation item = (Reservation) service.reserve(user("student"), booking(1), null, "r1");
-    service.restriction(
+    restrictions.restriction(
         "M3",
         1,
         new RestrictionInput(1, true, 1, from(), null, user("technician").id(), "repair-start"));
@@ -494,7 +496,7 @@ class ResourceIntegrationTest {
     Reservation boundary =
         (Reservation) service.reserve(user("student"), booking(1), null, "boundary-booking");
     TIME.set(from().plusMinutes(15).toInstant());
-    service.restriction(
+    restrictions.restriction(
         "M3",
         11,
         new RestrictionInput(
@@ -506,7 +508,7 @@ class ResourceIntegrationTest {
     Reservation late =
         (Reservation) service.reserve(user("student2"), booking(25), null, "late-booking");
     TIME.set(from().plusMinutes(16).toInstant());
-    service.restriction(
+    restrictions.restriction(
         "M3",
         12,
         new RestrictionInput(
@@ -559,15 +561,15 @@ class ResourceIntegrationTest {
     var admin = user("admin");
     var technician = user("technician");
     RestrictionInput approval = restriction(1, true, admin.id());
-    assertTrue(service.restriction("M2", 9, approval).applied());
-    assertFalse(service.restriction("M2", 9, approval).applied());
-    service.restriction(
+    assertTrue(restrictions.restriction("M2", 9, approval).applied());
+    assertFalse(restrictions.restriction("M2", 9, approval).applied());
+    restrictions.restriction(
         "M3", 1, new RestrictionInput(1, true, 1, from(), null, technician.id(), "m3a"));
-    service.restriction(
+    restrictions.restriction(
         "M3", 2, new RestrictionInput(1, true, 1, from(), null, technician.id(), "m3b"));
-    service.restriction("M2", 9, restriction(2, false, user("applicant").id()));
-    assertFalse(service.restriction("M2", 9, approval).active());
-    service.restriction(
+    restrictions.restriction("M2", 9, restriction(2, false, user("applicant").id()));
+    assertFalse(restrictions.restriction("M2", 9, approval).active());
+    restrictions.restriction(
         "M3", 1, new RestrictionInput(2, false, 1, from(), null, admin.id(), "m3a-release"));
     assertEquals(
         List.of("M3"),
@@ -580,12 +582,12 @@ class ResourceIntegrationTest {
         assertThrows(
                 ApiError.class,
                 () ->
-                    service.restriction(
+                    restrictions.restriction(
                         "M3",
                         2,
                         new RestrictionInput(1, false, 1, from(), null, admin.id(), "bad-version")))
             .status);
-    service.restriction(
+    restrictions.restriction(
         "M3", 2, new RestrictionInput(2, false, 1, from(), null, admin.id(), "m3b-release"));
     assertTrue(
         service
@@ -632,7 +634,7 @@ class ResourceIntegrationTest {
                       attempt(
                           barrier,
                           () ->
-                              service.restriction(
+                              restrictions.restriction(
                                   "M2", 99, restriction(1, true, user("admin").id())))));
       assertNotEquals(futures.get(0).get(), futures.get(1).get());
     }
@@ -734,7 +736,7 @@ class ResourceIntegrationTest {
                       attempt(
                           barrier,
                           () ->
-                              service.restriction(
+                              restrictions.restriction(
                                   "M3",
                                   45,
                                   new RestrictionInput(
@@ -806,9 +808,9 @@ class ResourceIntegrationTest {
         403,
         assertThrows(
                 ApiError.class,
-                () -> service.restriction("M2", 1, restriction(1, true, user("student").id())))
+                () -> restrictions.restriction("M2", 1, restriction(1, true, user("student").id())))
             .status);
-    service.restriction(
+    restrictions.restriction(
         "M3",
         1,
         new RestrictionInput(
@@ -824,7 +826,7 @@ class ResourceIntegrationTest {
         assertThrows(
                 ApiError.class,
                 () ->
-                    service.restriction(
+                    restrictions.restriction(
                         "M3",
                         1,
                         new RestrictionInput(
@@ -833,25 +835,42 @@ class ResourceIntegrationTest {
   }
 
   @Test
-  void committedRestrictionCanBeAcknowledgedAfterActorIsDisabled() {
+  void committedRestrictionCanBeAcknowledgedAfterActorIsDisabled() throws Exception {
     long technician = user("technician").id();
     var start = new RestrictionInput(1, true, 1, from(), null, technician, "m3-start");
-    assertTrue(service.restriction("M3", 1, start).applied());
+    var client = HttpClient.newHttpClient();
+    var uri = URI.create(base + "/internal/v1/restrictions/M3/1");
+    String body = json.writeValueAsString(start);
+    var request =
+        HttpRequest.newBuilder(uri)
+            .header("Content-Type", "application/json")
+            .header("X-Module-Key", MODULE_KEY)
+            .PUT(HttpRequest.BodyPublishers.ofString(body))
+            .build();
+    var first = client.send(request, HttpResponse.BodyHandlers.ofString());
+    assertEquals(200, first.statusCode(), first.body());
+    assertTrue(json.readTree(first.body()).path("applied").asBoolean());
     db.update("UPDATE users SET enabled=false WHERE id=?", technician);
 
-    assertEquals(new RestrictionResult(1, true, false), service.restriction("M3", 1, start));
+    // The replay bypasses the original actor's current roles, but still needs module auth.
+    assertEquals(
+        403,
+        send(client, "PUT", "/internal/v1/restrictions/M3/1", body, null).statusCode());
+    var replay = client.send(request, HttpResponse.BodyHandlers.ofString());
+    assertEquals(200, replay.statusCode(), replay.body());
+    assertEquals(new RestrictionResult(1, true, false), json.readValue(replay.body(), RestrictionResult.class));
     var changed =
         new RestrictionInput(1, true, 1, from().plusMinutes(1), null, technician, "m3-changed");
-    assertThrows(ApiError.class, () -> service.restriction("M3", 1, changed));
+    assertThrows(ApiError.class, () -> restrictions.restriction("M3", 1, changed));
     var next = new RestrictionInput(2, true, 1, from(), null, technician, "m3-next");
     assertEquals(
-        403, assertThrows(ApiError.class, () -> service.restriction("M3", 1, next)).status);
+        403, assertThrows(ApiError.class, () -> restrictions.restriction("M3", 1, next)).status);
     assertEquals(
         1,
         db.queryForObject(
             "SELECT count(*) FROM audit_logs WHERE action='RESTRICTION_ESTABLISHED'",
             Integer.class));
-    assertEquals(new RestrictionResult(1, true, false), service.restriction("M3", 1, start));
+    assertEquals(new RestrictionResult(1, true, false), restrictions.restriction("M3", 1, start));
   }
 
   @Test
@@ -1176,7 +1195,7 @@ class ResourceIntegrationTest {
     var old = (Reservation) service.reserve(user("student"), booking(1), null, "m1-source");
     service.cancel(user("student"), old.id(), null, "m1-cancel");
     var input = new ReuseRequest(from().plusDays(1), from().plusDays(1).plusHours(1));
-    service.restriction(
+    restrictions.restriction(
         "M2",
         910,
         new RestrictionInput(
@@ -1187,12 +1206,12 @@ class ResourceIntegrationTest {
                 ApiError.class,
                 () -> service.reuse(user("student"), old.id(), input, null, "m1-conflict"))
             .status);
-    service.restriction(
+    restrictions.restriction(
         "M2",
         910,
         new RestrictionInput(
             2, false, 1, input.startTime(), input.endTime(), user("admin").id(), "m1-release"));
-    service.restriction(
+    restrictions.restriction(
         "M3", 911, new RestrictionInput(1, true, 1, from(), null, user("admin").id(), "m1-m3"));
     assertEquals(
         409,
@@ -1239,7 +1258,7 @@ class ResourceIntegrationTest {
     var first = (Reservation) service.reserve(user("student"), booking(1), null, "m1-book");
     service.checkIn(user("student"), first.id(), "246810", null, "m1-in");
     service.reserve(user("student2"), booking(2), null, "m1-book-other");
-    service.restriction(
+    restrictions.restriction(
         "M3",
         912,
         new RestrictionInput(1, true, 1, from(), null, user("admin").id(), "m1-maintenance"));
@@ -1264,13 +1283,13 @@ class ResourceIntegrationTest {
         "m1-no-show");
     TIME.set(from().plusHours(2).toInstant());
     service.sweep();
-    service.restriction(
+    restrictions.restriction(
         "M3", 913, new RestrictionInput(1, true, 1, from(), null, user("admin").id(), "m1-m3-a"));
     TIME.set(from().plusHours(2).plusMinutes(30).toInstant());
-    service.restriction(
+    restrictions.restriction(
         "M3", 914, new RestrictionInput(1, true, 1, from(), null, user("admin").id(), "m1-m3-b"));
     TIME.set(from().plusHours(3).toInstant());
-    service.restriction(
+    restrictions.restriction(
         "M3",
         913,
         new RestrictionInput(2, false, 1, from(), null, user("admin").id(), "m1-release-a"));

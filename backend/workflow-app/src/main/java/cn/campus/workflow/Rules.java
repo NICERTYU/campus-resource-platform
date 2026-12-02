@@ -55,6 +55,10 @@ final class Rules {
       throw ApiException.bad("申请必须在同一天的教室开放时间内");
   }
 
+  static void require(String actual, String expected) {
+    if (!actual.equals(expected)) throw ApiException.conflict("当前状态不允许执行该操作");
+  }
+
   static void admin(User user) {
     if (!user.has("ADMIN")) throw ApiException.forbidden();
   }

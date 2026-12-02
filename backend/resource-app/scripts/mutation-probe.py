@@ -6,9 +6,9 @@ import re
 import subprocess
 
 root = Path(__file__).resolve().parents[3]
-source = root / "backend/resource-app/src/main/java/cn/campus/resource/ResourceService.java"
+source = root / "backend/resource-app/src/main/java/cn/campus/resource/ResourceRestrictions.java"
 original = source.read_text()
-anchor = re.compile(r'(?m)^[ \t]*audit\(\s*actor\.id\(\),\s*input\.active\(\)\s*\?\s*"RESTRICTION_ESTABLISHED"\s*:\s*"RESTRICTION_RELEASED",\s*type,\s*sourceId,\s*input\.requestId\(\)\);')
+anchor = re.compile(r'(?m)^[ \t]*writes\.audit\(\s*actor\.id\(\),\s*input\.active\(\)\s*\?\s*"RESTRICTION_ESTABLISHED"\s*:\s*"RESTRICTION_RELEASED",\s*type,\s*sourceId,\s*input\.requestId\(\)\);')
 matches = list(anchor.finditer(original))
 assert len(matches) == 1, "Mutation anchor must be unique"
 match = matches[0]

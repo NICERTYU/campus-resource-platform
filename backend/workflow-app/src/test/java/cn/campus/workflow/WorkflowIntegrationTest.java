@@ -459,11 +459,15 @@ class WorkflowIntegrationTest {
             .asText());
     assertEquals(1, COMMANDS.get());
     call("POST", "/repair-orders/" + id + "/complete", Map.of("note", "再次修复"), "tech", null, true);
-    assertEquals(
-        "ACCEPTED",
-        parse(call("POST", "/repair-orders/" + id + "/accept", Map.of(), "admin", null, true))
-            .path("status")
-            .asText());
+    var accepted =
+        call("POST", "/repair-orders/" + id + "/accept", Map.of(), "admin", "accept-once", true);
+    assertEquals(200, accepted.statusCode());
+    assertEquals("ACCEPTED", parse(accepted).path("status").asText());
+    var repeated =
+        call("POST", "/repair-orders/" + id + "/accept", Map.of(), "admin", "accept-once", true);
+    assertEquals(accepted.statusCode(), repeated.statusCode());
+    assertEquals(parse(accepted), parse(repeated));
+    assertEquals(2, COMMANDS.get());
     assertFalse(RESTRICTIONS.get("M3/" + id).path("active").asBoolean());
     assertEquals(2, RESTRICTIONS.get("M3/" + id).path("version").asInt());
   }

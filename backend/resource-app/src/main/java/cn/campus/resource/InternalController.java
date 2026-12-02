@@ -12,11 +12,14 @@ class InternalController {
   private final ModuleKey key;
   private final ResourceService service;
   private final Sessions sessions;
+  private final ResourceRestrictions restrictions;
 
-  InternalController(ModuleKey key, ResourceService service, Sessions sessions) {
+  InternalController(
+      ModuleKey key, ResourceService service, Sessions sessions, ResourceRestrictions restrictions) {
     this.key = key;
     this.service = service;
     this.sessions = sessions;
+    this.restrictions = restrictions;
   }
 
   private void verify(HttpServletRequest request) {
@@ -51,6 +54,6 @@ class InternalController {
       @RequestBody RestrictionInput input,
       HttpServletRequest request) {
     verify(request);
-    return service.restriction(type, id, input);
+    return restrictions.restriction(type, id, input);
   }
 }

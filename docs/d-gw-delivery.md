@@ -65,5 +65,5 @@ CAMPUS_DB_TEST=1 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests
 | --- | --- | --- | --- |
 | GW-PROC-01 | 仓库尚未创建版本 tag（`git tag -l` 为空） | 为验收/生产版本打附注 tag（如 `v1.0.0-rc1`），记录对应变更并在 `/actuator/info` 或发布记录中可追溯 | 郭威 |
 | GW-PROC-02 | 本人尚未在 GitHub 发布正式同伴评审 | 在 GitHub 完成 [同伴评审草稿](d-gw-peer-review.md) 中的真实评审并登记链接与回应 | 郭威 |
-| GW-REL-01 | 生产审批发布、发布前自动 `pg_dump` 备份、全新环境部署及线上回退尚未完成真实环境演练并留痕 | 演练完整生产发布与回退链路，加固 [rollback.sh](../scripts/rollback.sh) 健康/冒烟检查并清理云主机 `incoming/` 与旧 `releases/` 目录，将真实 Actions 链接回填 [实现与验证记录](implementation.md) | 郭威 |
+| GW-REL-01 | 生产审批发布、全新环境部署及线上回退尚未完成真实目标环境演练并留痕（自动 `pg_dump` 备份、`incoming/` 与旧 `releases/` 清理、公网 `/internal/` 404 校验及 `rollback.sh` 健康/冒烟校验已完成脚本与回归测试） | 按 [期末五项实演检查单](deployment.md#期末五项实演检查单对照课程任务书第七节) 在目标主机演练完整生产发布与回退链路，将真实 Actions 链接回填 [实现与验证记录](implementation.md) | 郭威 |
 | GW-TECH-03 | M1 合并后仍存在双统计口径与双通知入口；登录接口暂无失败限流（N+1 查询、M2 超时补偿 403 死循环、Outbox 时钟/退避、流程审计接口及 Nginx `X-Request-Id` 透传均已在本轮修复） | 协调 M1 收敛前端统计与通知展示；评估补充登录限流或保留在风险说明中 | 郭威 + M1 组 |

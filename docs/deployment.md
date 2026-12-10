@@ -152,24 +152,34 @@ CI首次启动双应用时最多等待前端入口300秒，覆盖镜像下载、
 
 发布只安装CI验证的镜像，不在服务器重新编译。测试任务串行，并在执行前核对main最新提交，避免旧流水线覆盖新版本。全组3个镜像一次更新，迁移自动执行；应用健康检查、Flyway历史与提交记录随发布保存。`/actuator/info` 在容器内部提供commit信息。
 
-生产发布：创建 `campus-prod` environment，配置同名Secrets与该环境的 HTTPS `SMOKE_URL`，并在GitHub设置required reviewers。手动运行workflow并勾选production，经平台审批后安装本次已验证制品。测试与生产共用公网检查，确认首页可达、资源服务返回CSRF令牌、流程服务对未登录请求返回401。应为验收版本创建Git tag。仓库门禁设置必须通过verify后才能合并；平台设置不是本地YAML自动配置的能力。
+生产发布：创建 `campus-prod` environment，配置同名Secrets与该环境的 HTTPS `SMOKE_URL`，并在GitHub设置required reviewers。手动运行workflow并勾选production，经平台审批后安装本次已验证制品。测试与生产共用公网检查，确认首页可达、资源服务返回CSRF令牌、流程服务对未登录请求返回401，且公共入口访问 `/internal/v1/identity` 返回404。应为验收版本创建Git tag。仓库门禁设置必须通过verify后才能合并；平台设置不是本地YAML自动配置的能力。
 
 `current` 记录通过内部健康和迁移检查的安装版本，`verified` 记录通过公网检查的版本。重复发布同一提交时保留 `previous`。不同提交发布时优先用上一已验证版本作为回退目标，尚无 `verified` 记录时使用上一个已安装版本。公网检查失败时工作流报错，保留原 `verified` 且跳过清理。
 
-公网检查成功后，服务器自动清理此发布目录中有成功安装记录的旧应用镜像，默认保留5套，每套为同一提交的三个应用镜像。优先保留测试和生产的 `current`、`previous`、`verified` 对应版本，以及运行或停止的容器引用的版本，再按安装时间从新到旧补足5套。受保护的版本超过5套时全部保留。测试和生产共用 Docker 时使用同一个部署根目录，安装、回退、清理共用镜像锁。数据库镜像、数据卷、备份和上传压缩包由各自的运维流程管理。单个镜像删除失败会在流水线中显示警告。
+公网检查成功后，服务器自动清理此发布目录中有成功安装记录的旧应用镜像，默认保留5套，每套为同一提交的三个应用镜像。优先保留测试和生产的 `current`、`previous`、`verified` 对应版本，以及运行或停止的容器引用的版本，再按安装时间从新到旧补足5套。受保护的版本超过5套时全部保留。同时在确认成功后同步清理已淘汰版本的 `releases/<commit>` 目录、已确认及已淘汰版本在 `incoming/` 中的上传压缩包（保留非发布归档文件），并在 `$DEPLOY_ROOT/backups/` 中保留最近 10 份生产自动备份。测试和生产共用 Docker 时使用同一个部署根目录，安装、回退、清理共用镜像锁。数据库镜像与数据卷由运维流程管理。单个镜像或文件删除失败会在流水线中显示警告。
 
 ## 备份与回退
 
-发布前从对应项目数据库创建备份：
+对存量 `campus-prod` 执行升级发布时，[remote-install.sh](../deploy/remote-install.sh) 会在 `docker compose up` 启动迁移前自动执行 `pg_dump -Fc`，并将私有权限（`0600`）备份写入 `$DEPLOY_ROOT/backups/campus-prod-<UTC时间>-before-<commit前12位>.dump`；若备份失败或为空，立即中止安装，不触发容器重建或迁移。全新空环境首次安装 `campus-prod` 时尚无既有数据库容器，脚本明确记录并跳过升级前备份。也可随时手工创建备份：
 
 ```bash
 docker compose --env-file .local/prod.env -p campus-prod -f deploy/compose.yml exec -T db pg_dump -U campus_owner -d campus -Fc > campus-backup.dump
 ```
 
-服务器保存环境的current/previous提交与迁移记录，保留旧镜像。确认schema向后兼容后使用：
+服务器保存环境的current/previous提交与迁移记录，保留旧镜像。确认schema向后兼容后执行回退（可附带第 5 参数 HTTPS `SMOKE_URL`，在双应用内部 `/actuator/health` 均通过后再执行公网冒烟并更新 `verified`）：
 
 ```bash
-./scripts/rollback.sh /srv/campus /srv/campus/secrets/prod.env campus-prod PREVIOUS_COMMIT
+./scripts/rollback.sh /srv/campus /srv/campus/secrets/prod.env campus-prod PREVIOUS_COMMIT https://YOUR_PUBLIC_HOST
 ```
 
-回退只切换应用，不逆向执行Flyway迁移；破坏性schema修改必须先备份并另行恢复数据库，不能承诺换旧镜像就恢复数据。云测试部署和SSH安装已实际完成；生产审批发布及线上回退演示尚须在相应目标环境实际完成。
+回退前脚本校验绝对路径与目标版本 `compose.yml` 存在；内部健康检查失败时不会覆盖 `current`/`previous`。回退只切换应用，不逆向执行Flyway迁移；破坏性schema修改必须先备份并另行恢复数据库，不能承诺换旧镜像就恢复数据。云测试部署和SSH安装已实际完成；生产审批发布及线上回退演示尚须在相应目标环境实际完成。
+
+## 期末五项实演检查单（对照课程任务书第七节）
+
+| 实演项 | 演示入口与命令 | 现场可核验输出 |
+| --- | --- | --- |
+| 1. 全新环境经流水线部署 | 清空或使用全新 `DEPLOY_ROOT`/独立 Compose 项目（如全新 `campus-prod` 空数据卷），通过 CI `verify` → `install-verified-release.sh` 安装 | 日志显示首次安装跳过升级前备份、Flyway 从空库执行全部迁移、`migrations-*.txt` 全部 `t`、公网 HTTPS 冒烟与 `/internal/v1/identity` 404 通过 |
+| 2. 提交变更自动触发构建与测试 | 推送提交至 `main`，打开 [GitHub Actions](https://github.com/NICERTYU/campus-resource-platform/actions/workflows/ci.yml) | 自动依次跑通 Python 文档/边界、双后端真实 PostgreSQL `verify`、前端 Vitest/构建、真实 HTTP/故障恢复/数据库隔离、Playwright 浏览器与 3 镜像打包 |
+| 3. 含 schema 变更的部署与数据演化 | 展示历史 Flyway 版本化迁移（资源 V1→V5、流程 V1→V7）及真实旧库升级集成测试 `versionOneDatabaseUpgradesWithoutLosingBusinessData`、`upstreamVersionFourUpgradePreservesExistingDataAndSupportsLocalEvents`、`upgradeFromV2PreservesLegacyApprovalAndDataAndReplaysCleanly` | 空库一次性重放成功、旧库业务数据逐项保留、已发布迁移校验和不变、重复迁移 0 变动 |
+| 4. 生产环境审批发布与回退 | 打附注 tag（`git tag -a v1.0.0 -m "..."`），手动触发 `workflow_dispatch`（勾选 `production`）并在 `campus-prod` environment 人工审批；部署后检查 `/actuator/info` 与自动生成的 `$DEPLOY_ROOT/backups/*.dump`；再运行 `scripts/rollback.sh ... PREVIOUS_COMMIT https://...` | 审批日志可追溯、发布前自动留存 `0600` 备份、回退使用 `--pull never` 零重新编译切换旧镜像并通过双应用健康与公网冒烟检查 |
+| 5. 跨模块真实网络调用与状态写回 | 在浏览器或 HTTP 验收中演示 M2 审批通过 / M3 开工维修 → `workflow-app` 经 HTTP 调用 `resource-app` `/internal/v1/restrictions/*` → M1 座位查询显示 `M2`/`M3` 来源限制；展示 `test_network_recovery.py` 断网/丢响应/重启恢复与 `mutation-probe.py` 破坏性验证 | 两侧审计日志与错误提示共享同一 `requestId`，多来源逐一解除互不误清，移除来源过滤时测试必败 |

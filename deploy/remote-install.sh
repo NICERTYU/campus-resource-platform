@@ -5,7 +5,7 @@ deploy_root="${1:?}"; revision="${2:?}"; env_file="${3:?}"; project="${4:?}"
 [[ "$deploy_root" == /* && "$env_file" == /* && "$revision" =~ ^[0-9a-f]{40}$ ]] || exit 2
 [[ "$project" == campus-test || "$project" == campus-prod ]] || exit 2
 phase='acquire deployment lock'
-trap 'result=$?; printf "[deploy] FAILED: %s (exit %s)\n" "$phase" "$result" >&2; exit "$result"' ERR
+trap 'result=$?; rm -f "${backup_file:+$backup_file.tmp}"; printf "[deploy] FAILED: %s (exit %s)\n" "$phase" "$result" >&2; exit "$result"' ERR
 echo '[deploy] Waiting for deployment lock (limit 180s)'
 mkdir -p "$deploy_root/releases" "$deploy_root/locks"
 exec 9>"$deploy_root/locks/release-images.lock"
@@ -20,6 +20,34 @@ timeout --signal=TERM --kill-after=10s 30s tar -xzf "incoming/source-$revision.t
 phase='load verified Docker images'
 echo '[deploy] Loading verified Docker images (limit 300s)'
 timeout --signal=TERM --kill-after=10s 300s bash -o pipefail -c 'gzip -dc "$1" | docker load' _ "incoming/images-$revision.tar.gz" </dev/null
+current_file="$deploy_root/$project.current"
+if [[ "$project" == campus-prod ]]; then
+  if [[ -f "$current_file" ]]; then
+    previous_installed="$(<"$current_file")"
+    previous_compose_file="$deploy_root/releases/$previous_installed/deploy/compose.yml"
+    if [[ "$previous_installed" =~ ^[0-9a-f]{40}$ && -f "$previous_compose_file" ]]; then
+      phase='pre-release production database backup'
+      echo '[deploy] Backing up campus-prod database before migration/startup (limit 120s)'
+      mkdir -p "$deploy_root/backups"
+      chmod 700 "$deploy_root/backups"
+      backup_stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+      backup_file="$deploy_root/backups/campus-prod-$backup_stamp-before-${revision:0:12}.dump"
+      previous_compose=(docker compose --env-file "$env_file" -p "$project" -f "$previous_compose_file")
+      install -m 600 /dev/null "$backup_file.tmp"
+      BUILD_COMMIT="$previous_installed" timeout --signal=TERM --kill-after=10s 120s \
+        "${previous_compose[@]}" exec -T --interactive=false db \
+        env PGCONNECT_TIMEOUT=10 pg_dump -U campus_owner -d campus -Fc \
+        > "$backup_file.tmp" </dev/null
+      [[ -s "$backup_file.tmp" ]] || { rm -f "$backup_file.tmp"; echo '[deploy] Production backup is empty' >&2; exit 1; }
+      mv "$backup_file.tmp" "$backup_file"
+      echo "[deploy] Saved production database backup: $backup_file"
+    else
+      echo '[deploy] Existing campus-prod compose file unavailable; skipping automatic pre-release backup'
+    fi
+  else
+    echo '[deploy] First campus-prod installation; skipping pre-release database backup'
+  fi
+fi
 export BUILD_COMMIT="$revision"
 compose=(docker compose --env-file "$env_file" -p "$project" -f "$release_dir/deploy/compose.yml")
 # Keep the SSH-fed script stdin away from Compose commands.
@@ -40,7 +68,6 @@ timeout --signal=TERM --kill-after=10s 30s "${compose[@]}" exec -T --interactive
   > "$release_dir/migrations-$project.txt.tmp" </dev/null
 mv "$release_dir/migrations-$project.txt.tmp" "$release_dir/migrations-$project.txt"
 phase='record completed release'
-current_file="$deploy_root/$project.current"
 if [[ -f "$current_file" && "$(<"$current_file")" != "$revision" ]]; then
   previous_source="$current_file"
   verified_file="$deploy_root/$project.verified"

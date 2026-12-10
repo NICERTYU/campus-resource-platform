@@ -53,6 +53,15 @@ if "up" in args:
         record(consumed=len(sys.stdin.read()))
     sys.exit(0)
 if "exec" in args:
+    if "pg_dump" in args:
+        record()
+        if os.environ.get("FAKE_BACKUP_FAIL") == "1":
+            sys.exit(23)
+        sys.stdout.buffer.write(b"PGDMP-fake-backup-data")
+        sys.exit(0)
+    if "curl" in args and os.environ.get("FAKE_HEALTH_FAIL") == "1":
+        record()
+        sys.exit(22)
     if "psql" in args and os.environ.get("FAKE_MIGRATIONS_FAIL") == "1":
         sys.exit(19)
     if "--interactive=false" not in args:
@@ -101,9 +110,9 @@ class RemoteInstallTests(unittest.TestCase):
         self.previous = self.deploy_root / "campus-test.previous"
         self.migrations = self.deploy_root / "releases" / REVISION / "migrations-campus-test.txt"
 
-    def install(self, **environment):
+    def install(self, project="campus-test", **environment):
         return subprocess.run(["bash", "-s", "--", str(self.deploy_root), REVISION,
-                               str(self.environment_file), "campus-test"],
+                               str(self.environment_file), project],
                               input=INSTALLER.read_text(), cwd=self.home,
                               env=dict(self.environment, **environment), capture_output=True,
                               text=True, timeout=10)
@@ -147,6 +156,7 @@ class RemoteInstallTests(unittest.TestCase):
         target = self.deploy_root / "releases" / OLD_REVISION / "deploy/compose.yml"
         target.parent.mkdir(parents=True)
         target.write_text("services: {}\n")
+        before_rollback = len(self.log.read_text().splitlines())
         result = subprocess.run(["bash", str(ROOT / "scripts/rollback.sh"), str(self.deploy_root),
                                  str(self.environment_file), "campus-test", OLD_REVISION],
                                 cwd=self.home, env=self.environment, capture_output=True,
@@ -154,11 +164,15 @@ class RemoteInstallTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.current.read_text(), OLD_REVISION + "\n")
         self.assertEqual(self.previous.read_text(), REVISION + "\n")
-        rollback = json.loads(self.log.read_text().splitlines()[-1])
-        self.assertEqual(rollback["commit"], OLD_REVISION)
-        self.assertIn(str(target), rollback["args"])
-        self.assertIn(["--pull", "never"], [rollback["args"][i:i + 2]
-                                           for i in range(len(rollback["args"]) - 1)])
+        rollback_cmds = [json.loads(line) for line in self.log.read_text().splitlines()[before_rollback:]]
+        self.assertEqual(len(rollback_cmds), 3)
+        rollback_up = rollback_cmds[0]
+        self.assertEqual(rollback_up["commit"], OLD_REVISION)
+        self.assertIn(str(target), rollback_up["args"])
+        self.assertIn(["--pull", "never"], [rollback_up["args"][i:i + 2]
+                                            for i in range(len(rollback_up["args"]) - 1)])
+        self.assertIn("http://localhost:8081/actuator/health", rollback_cmds[1]["args"])
+        self.assertIn("http://localhost:8082/actuator/health", rollback_cmds[2]["args"])
 
     def test_install_after_failed_public_check_prefers_last_verified_rollback_version(self):
         verified = "c" * 40
@@ -193,6 +207,14 @@ class RemoteInstallTests(unittest.TestCase):
             REVISION, OLD_REVISION, production, unmanaged, newest, middle)]
         images += [f"campus-workflow {used} sha256:used", "campus-workflow local sha256:local",
                    f"unrelated-app {old} sha256:outside"]
+        (self.home / "incoming" / f"images-{old}.tar.gz").write_bytes(b"stale")
+        (self.home / "incoming" / "keep-operator-note.txt").write_text("keep\n")
+        backups_dir = self.deploy_root / "backups"
+        backups_dir.mkdir(parents=True, exist_ok=True)
+        for idx in range(12):
+            dump = backups_dir / f"campus-prod-20261201T0000{idx:02d}Z-before-aaaa1111bbbb.dump"
+            dump.write_bytes(b"dump")
+            os.utime(dump, (idx + 1, idx + 1))
 
         result = self.confirm(FAKE_IMAGES="\n".join(images), FAKE_CONTAINERS="stopped-container",
                               FAKE_CONTAINER_IMAGE="sha256:used")
@@ -203,6 +225,18 @@ class RemoteInstallTests(unittest.TestCase):
         removed = [command[2:] for command in commands if command[:2] == ["image", "rm"]]
         self.assertEqual(removed, [[f"{repo}:{old}"] for repo in (
             "campus-workflow", "campus-resource", "campus-web")] + [[f"campus-workflow:{middle}"]])
+        # Pruned release directories and verified/pruned incoming archives are cleaned up.
+        self.assertFalse((self.deploy_root / "releases" / old).exists())
+        self.assertFalse((self.deploy_root / "releases" / middle).exists())
+        for kept in (REVISION, OLD_REVISION, production, used, newest):
+            self.assertTrue((self.deploy_root / "releases" / kept).is_dir(), kept)
+        self.assertFalse((self.home / "incoming" / f"images-{REVISION}.tar.gz").exists())
+        self.assertFalse((self.home / "incoming" / f"source-{REVISION}.tar.gz").exists())
+        self.assertFalse((self.home / "incoming" / f"images-{old}.tar.gz").exists())
+        self.assertTrue((self.home / "incoming" / "keep-operator-note.txt").is_file())
+        self.assertEqual(len(list(backups_dir.glob("campus-prod-*.dump"))), 10)
+        self.assertFalse((backups_dir / "campus-prod-20261201T000000Z-before-aaaa1111bbbb.dump").exists())
+        self.assertTrue((backups_dir / "campus-prod-20261201T000011Z-before-aaaa1111bbbb.dump").exists())
 
     def test_outdated_confirmation_cannot_mark_release_verified_or_prune_images(self):
         result = self.install()
@@ -253,6 +287,88 @@ class RemoteInstallTests(unittest.TestCase):
         self.assertIn("FAILED: load verified Docker images", result.stderr)
         self.assertFalse(self.current.exists())
         self.assertFalse(self.migrations.exists())
+
+    def test_production_upgrade_takes_private_backup_before_up_and_first_install_skips(self):
+        # First clean-slate production install succeeds without a preexisting database.
+        first = self.install(project="campus-prod")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("First campus-prod installation; skipping pre-release database backup", first.stdout)
+        self.assertEqual((self.deploy_root / "campus-prod.current").read_text(), REVISION + "\n")
+        self.assertFalse((self.deploy_root / "backups").exists())
+
+        # Subsequent production upgrade runs pg_dump before compose up and saves a 0600 dump.
+        old_compose = self.deploy_root / "releases" / OLD_REVISION / "deploy/compose.yml"
+        old_compose.parent.mkdir(parents=True, exist_ok=True)
+        old_compose.write_text("services: {}\n")
+        (self.deploy_root / "campus-prod.current").write_text(OLD_REVISION + "\n")
+        self.log.unlink()
+        upgrade = self.install(project="campus-prod")
+        self.assertEqual(upgrade.returncode, 0, upgrade.stderr)
+        dumps = list((self.deploy_root / "backups").glob(f"campus-prod-*-before-{REVISION[:12]}.dump"))
+        self.assertEqual(len(dumps), 1)
+        self.assertEqual(dumps[0].read_bytes(), b"PGDMP-fake-backup-data")
+        self.assertEqual(dumps[0].stat().st_mode & 0o777, 0o600)
+        commands = [json.loads(line) for line in self.log.read_text().splitlines()]
+        dump_index = next(i for i, cmd in enumerate(commands) if "pg_dump" in cmd["args"])
+        up_index = next(i for i, cmd in enumerate(commands) if "up" in cmd["args"])
+        self.assertLess(dump_index, up_index)
+        self.assertEqual(commands[dump_index]["commit"], OLD_REVISION)
+
+    def test_production_backup_failure_aborts_before_compose_up(self):
+        old_compose = self.deploy_root / "releases" / OLD_REVISION / "deploy/compose.yml"
+        old_compose.parent.mkdir(parents=True, exist_ok=True)
+        old_compose.write_text("services: {}\n")
+        (self.deploy_root / "campus-prod.current").write_text(OLD_REVISION + "\n")
+        result = self.install(project="campus-prod", FAKE_BACKUP_FAIL="1")
+        self.assertEqual(result.returncode, 23, result.stderr)
+        self.assertIn("FAILED: pre-release production database backup", result.stderr)
+        self.assertEqual((self.deploy_root / "campus-prod.current").read_text(), OLD_REVISION + "\n")
+        commands = [json.loads(line) for line in self.log.read_text().splitlines()]
+        self.assertFalse(any("up" in cmd["args"] for cmd in commands))
+        self.assertEqual(list((self.deploy_root / "backups").glob("*.dump")), [])
+
+    def test_rollback_guards_inputs_health_and_optional_public_smoke_check(self):
+        self.deploy_root.mkdir()
+        (self.deploy_root / "campus-prod.current").write_text(REVISION + "\n")
+        # Reject relative deploy root or missing target release compose file.
+        rel = subprocess.run(["bash", str(ROOT / "scripts/rollback.sh"), "relative/path",
+                              str(self.environment_file), "campus-prod", OLD_REVISION],
+                             cwd=self.home, env=self.environment, capture_output=True, text=True, timeout=10)
+        self.assertEqual(rel.returncode, 2)
+        missing = subprocess.run(["bash", str(ROOT / "scripts/rollback.sh"), str(self.deploy_root),
+                                  str(self.environment_file), "campus-prod", OLD_REVISION],
+                                 cwd=self.home, env=self.environment, capture_output=True, text=True, timeout=10)
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn("Missing release compose file", missing.stderr)
+
+        target = self.deploy_root / "releases" / OLD_REVISION / "deploy/compose.yml"
+        target.parent.mkdir(parents=True)
+        target.write_text("services: {}\n")
+        # Failed internal health check keeps previous .current pointer intact.
+        unhealthy = subprocess.run(["bash", str(ROOT / "scripts/rollback.sh"), str(self.deploy_root),
+                                    str(self.environment_file), "campus-prod", OLD_REVISION],
+                                   cwd=self.home, env=dict(self.environment, FAKE_HEALTH_FAIL="1"),
+                                   capture_output=True, text=True, timeout=10)
+        self.assertEqual(unhealthy.returncode, 22)
+        self.assertEqual((self.deploy_root / "campus-prod.current").read_text(), REVISION + "\n")
+
+        # Optional HTTPS smoke URL verifies public boundary and updates .verified.
+        curl = self.home / "bin" / "curl"
+        curl.write_text(
+            "#!/usr/bin/env python3\nimport pathlib,sys\nargs=sys.argv[1:]\nurl=args[-1]\n"
+            "dest=pathlib.Path(args[args.index('-o')+1])\nstatus=200\n"
+            "if url.endswith('/auth/csrf'): dest.write_text('{\"token\":\"ok\"}')\n"
+            "elif url.endswith('/classroom-applications'): dest.write_text('{\"code\":\"UNAUTHENTICATED\"}'); status=401\n"
+            "elif url.endswith('/internal/v1/identity'): status=404\n"
+            "if '-w' in args: print(status)\n"
+        )
+        curl.chmod(0o755)
+        verified = subprocess.run(["bash", str(ROOT / "scripts/rollback.sh"), str(self.deploy_root),
+                                   str(self.environment_file), "campus-prod", OLD_REVISION, "https://example.invalid"],
+                                  cwd=self.home, env=self.environment, capture_output=True, text=True, timeout=10)
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        self.assertEqual((self.deploy_root / "campus-prod.current").read_text(), OLD_REVISION + "\n")
+        self.assertEqual((self.deploy_root / "campus-prod.verified").read_text(), OLD_REVISION + "\n")
 
 
 if __name__ == "__main__":

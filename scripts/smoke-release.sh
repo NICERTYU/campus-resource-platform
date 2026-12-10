@@ -13,3 +13,5 @@ python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["token"]' "$res
 status="$(curl "${curl_args[@]}" -o "$response" -w '%{http_code}' "$url/api/v1/classroom-applications")"
 [[ "$status" == 401 ]] || { echo '[deploy] Public workflow endpoint did not return 401' >&2; exit 1; }
 python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["code"] == "UNAUTHENTICATED"' "$response"
+status="$(curl "${curl_args[@]}" -o /dev/null -w '%{http_code}' "$url/internal/v1/identity")"
+[[ "$status" == 404 ]] || { echo '[deploy] Public internal endpoint must return 404' >&2; exit 1; }

@@ -52,6 +52,8 @@ if url.endswith("/auth/csrf"):
 elif url.endswith("/classroom-applications"):
     destination.write_text('{"code":"UNAUTHENTICATED"}')
     status = 401
+elif url.endswith("/internal/v1/identity"):
+    status = 200 if os.environ.get("FAKE_INTERNAL_EXPOSED") else 404
 if "-w" in args:
     print(status)
 '''
@@ -189,6 +191,12 @@ class ReleaseTransportTests(unittest.TestCase):
         result = self.install(SMOKE_URL="https://example.invalid", FAKE_PUBLIC_FAILURE="1")
         self.assertEqual(result.returncode, 60, result.stderr)
         self.assertIn("FAILED: verify public HTTPS endpoint", result.stderr)
+        self.assertEqual([command["name"] for command in self.commands()], ["ssh", "scp", "ssh"])
+
+    def test_public_check_rejects_exposed_internal_endpoint(self):
+        result = self.install(SMOKE_URL="https://example.invalid", FAKE_INTERNAL_EXPOSED="1")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Public internal endpoint must return 404", result.stderr)
         self.assertEqual([command["name"] for command in self.commands()], ["ssh", "scp", "ssh"])
 
     def test_real_ssh_connection_refused_fails_before_upload(self):

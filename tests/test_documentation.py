@@ -308,6 +308,22 @@ class DocumentationIntegrityTests(unittest.TestCase):
         self.assertIn(decision.resolve(), linked,
                       "technical plan must link to the Layer D written decision record")
 
+    def test_guo_wei_process_documents_link_to_real_code_and_tests(self):
+        for filename in ("d-gw-delivery.md", "d-gw-ai-ethics.md", "d-gw-peer-review.md"):
+            document = PROJECT_ROOT / "docs" / filename
+            with self.subTest(document=filename):
+                self.assertTrue(document.is_file(), f"docs/{filename} is missing")
+                content = document.read_text(encoding="utf-8")
+                self.assertEqual(link_problems(content, document, PROJECT_ROOT), [])
+                paths = [local_target(link, document, PROJECT_ROOT)
+                         for link in markdown_destinations(content)]
+                files = [path.relative_to(PROJECT_ROOT) for path in paths if path and path.is_file()]
+                self.assertTrue(
+                    any("main" in path.parts or path.parts[0] in ("deploy", "scripts")
+                        for path in files),
+                    f"{filename} should cite real implementation or release files",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

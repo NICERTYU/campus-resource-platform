@@ -58,15 +58,39 @@
 
 AI 能够高效生成脚手架、测试和文档草稿，但**AI 不能承担工程质量责任、安全后果或课程署名**。在本项目中，所有 AI 生成代码都以真实数据库/HTTP/浏览器行为测试和受控破坏验证作为门槛；尚未完成的生产审批发布、外部通知送达、动态 RBAC 和同伴正式评审均在文档中如实留痕，不通过改写文案掩盖过程缺口。
 
-## 三、待郭威本人核对与补记清单（完成后填入事实记录）
+## 三、核心代码路径与方案取舍自查导读（基于真实提交与源码整理）
 
-> 以下事项涉及个人理解、人工决策与真实外部操作，须由郭威本人完成后填写，未完成前保持“待核对”状态：
+> 说明：本节依据仓库真实源码与提交记录整理了郭威主责模块的关键实现机制与真实迭代取舍，用于辅助本人逐项核对代码与准备课程答辩/论文，**不替代本人通读源码后的独立确认**。
+
+### 1. 公共层与发布核心代码核对路径
+
+| 模块与文件 | 关键函数 / 机制 | 需重点核对的并发、权限与异常路径 |
+| --- | --- | --- |
+| 统一教室锁与占用查询：[ClassroomOccupancy.java](../backend/resource-app/src/main/java/cn/campus/resource/ClassroomOccupancy.java) | `lockRoom()`、`restrictionTypes()`、`occupied()`、`liveRecords()` | 所有影响可用性的写操作均先对 `classrooms` 执行 `SELECT ... FOR UPDATE` 行锁，保证 M1 预约、M2 审批占用、M3 维修限制和空间维护在同一把教室锁下串行裁决；`occupied()` 排除已过签到截止的 `PENDING` 预约，避免扫描延迟导致误占座 |
+| 跨模块限制裁决：[ResourceRestrictions.java](../backend/resource-app/src/main/java/cn/campus/resource/ResourceRestrictions.java) | `restriction(type, sourceId, input)` | 先获取 `advisory("restriction:...")` 与 `lockRoom()`；若 `(source_type, source_id)` 的 `version` 与 `command_hash` 完全一致，直接幂等返回 `applied=false`（即使原操作者随后被停用，也不阻塞已提交命令的丢响应确认）；新版本再校验当前角色、教室不可变更、M2 冲突检查与 M3 多来源并存；解除时写 `released_at` 保留版本墓碑，阻止旧版本重建 |
+| 账号权限与会话注销：[AccountService.java](../backend/resource-app/src/main/java/cn/campus/resource/AccountService.java)、[Sessions.java](../backend/resource-app/src/main/java/cn/campus/resource/Sessions.java) | `committed()`、`update()`、`resetPassword()`、`withAccountLock()`、`invalidate()` | 使用 64 桶用户名分段锁覆盖“登录认证 → 登记会话”与“改密/改权提交 → 注销旧会话”，避免旧密码认证跨过改密后建立有效会话；事务内重新校验操作者仍为启用 `ADMIN`，禁止停用自己、移除自己管理员角色或清除最后一个启用管理员；仅修改姓名时保留原会话，幂等重放不重复注销新会话 |
+| 流程写入与 Outbox 重试：[WorkflowWrites.java](../backend/workflow-app/src/main/java/cn/campus/workflow/WorkflowWrites.java)、[OutboxProcessor.java](../backend/workflow-app/src/main/java/cn/campus/workflow/OutboxProcessor.java) | `write()`、`process()`、`finish()` | 业务状态与 `outbox` 命令意图在第一段本地事务落库；网络调用故意放在事务外，避免长事务拖死连接池；第二段事务按 `attempt_token` 与 `source_version` 条件提交终态。已知待改进边界：M2 超期自动解除在申请人失权时会返回 403 且被持续重试，且 `retry()` 使用 DB `CURRENT_TIMESTAMP` 与 `due_at` 使用注入 `Clock` 存在基准差异（已记录在 [d-gw-delivery.md](d-gw-delivery.md) 与 [d-gw-peer-review.md](d-gw-peer-review.md)） |
+| 远端安装与输入隔离：[remote-install.sh](../deploy/remote-install.sh)、[install-verified-release.sh](../scripts/install-verified-release.sh) | `flock` 双锁、`timeout` 阶段限流、SSH stdin 隔离 | 使用 `release-images.lock` 与 `$project.lock` 串行保护镜像与环境；`docker compose up` 使用 `</dev/null`、`exec` 使用 `--interactive=false` 防止消耗 `bash -s` 脚本输入；仅当两个应用健康检查与 Flyway 迁移记录查询全部成功后才原子更新 `current`/`previous` |
+| 公网确认与 5 套镜像清理：[smoke-release.sh](../scripts/smoke-release.sh)、[confirm-release.sh](../deploy/confirm-release.sh) | `verified` 写入与受保护镜像筛选 | 必须先通过公网 HTTPS 首页 200、资源 CSRF 令牌及流程 401 检查才写入 `verified` 并清理旧镜像；保留列表强制保护 `campus-test`/`campus-prod` 的 `current`/`previous`/`verified` 及运行/停止容器引用镜像，再按安装时间补足最近 5 套，防止回退目标被误删 |
+
+### 2. 基于真实提交记录的典型方案权衡案例
+
+以下 4 个案例均对应仓库内可查证的提交演进，可作为课程论文“理解并评估 AI 方案而非盲目接受”的真实素材：
+
+1. **单台华为云服务器与双应用折中（`999398e` → `1180431`）**：初版技术方案起草后，结合 1200 元实验预算与单台云主机约束修订，没有按四个模块强拆四个独立后端服务，而是采用 `resource-app` + `workflow-app` 双应用加双 PostgreSQL schema 隔离——既保留课程要求的真实跨网络 HTTP 联动与数据库账号隔离，又避免单机 1.6 GiB 内存下多 JVM 实例 OOM。
+2. **契约先行与规则先冻再编码（`9c8a349` → `d71ab27`）**：未在需求模糊时直接让 AI 生成代码，而是先在 [acceptance.md](acceptance.md) 定稿 7 条业务边界（签到窗口半开区间、维修覆盖签到截止免违约、多来源解除等）并在 [api-contract.md](api-contract.md) 锁定接口与状态码，再实施代码与 T01–T15 回归。
+3. **以真实环境故障反推测试盲区（`8807b5a`、`21e6380`）**：云测试实操先后暴露了“SSH `bash -s` 下 `docker compose` 吞掉标准输入”与“公网 HTTP 缺少 `crypto.randomUUID` 导致登录前报错”两个纯单测/后端 HTTP 脚本未能覆盖的真实缺陷；修正时均未仅打补丁，而是分别固化为 [test_remote_install.py](../tests/test_remote_install.py) 与 [login-runtime.spec.ts](../frontend/e2e/login-runtime.spec.ts) 回归，并在生产构建中隐藏演示账号口令。
+4. **镜像清理策略与模块边界二次演进（`f7723d6` → `9b243a6`、`609815a`）**：首次引入确认清理（`f7723d6`）只保留受保护指针镜像；复核回退缓冲需求后同日演进为保留最近 5 套已安装应用镜像（`9b243a6`）。后期 M1/M2/M3 增量合入导致核心 Service 膨胀后，通过 `609815a` 将工单流转与公共协调层显式拆分并同步更新破坏性探针，提升模块可维护性。
+
+## 四、待郭威本人最终确认与补记项（AI 不代签）
+
+> 以下条目属于个人实操确认或外部真实记录，须由郭威本人亲自完成或核实后补填；在本人未执行前如实保持“待确认”状态：
 
 | 核对项 | 当前状态 | 本人完成后应补记内容 |
 | --- | --- | --- |
-| 核心代码人工逐行复核 | 待本人确认 | 实际阅读的公共层文件清单（如 `ResourceRestrictions`、`OutboxProcessor`、`AccountService`、`remote-install.sh`、`confirm-release.sh`）及对并发/异常路径的自述理解 |
-| 人工否决或修改 AI 方案的真实案例 | 待本人补记 | 写出 1–2 个在设计或排障过程中你否决 AI 首次方案、或手动修正 AI 代码/配置的具体经过与依据（若某阶段未手动修改，如实写明） |
+| 通读核对上述 6 个核心代码路径 | 待本人确认 | 本人通读第三节所列文件后的确认日期与补充理解 |
+| 是否有未在 Git 体现的手工修改 / 否决 AI 细节 | 待本人如实说明 | 若有线下手工改稿或对话中否决过 AI 候选方案的细节，补充具体经过；若均以“审阅方案/提约束/验收测试”方式驱动，如实写明即可，不编造 |
 | 公共层 D 决策记录与全组确认 | 待确认 | 核对 [layer-d-decision.md](layer-d-decision.md) 并组织全组在 PR 或讨论中签字确认 |
 | 真实同伴评审与被评审证据 | 待完成 | 在 GitHub 发布对队友代码的正式评审（见 [d-gw-peer-review.md](d-gw-peer-review.md)），并登记至少 2 名队友对本轮及前期公共层变更的复核链接 |
 | 生产发布、tag 与线上回退实演 | 待完成 | 补记验收 tag 名称、生产审批发布 Actions 链接、发布前备份与实际回退验证结果 |
-| 个人课程论文转化 | 待撰写 | 将上述真实过程管理经验、偏差反思与伦理取舍整理入最终个人课程论文 |
+| 个人课程论文定稿 | 待撰写 | 基于本文事实材料与本人真实反思撰写并提交个人课程论文 |

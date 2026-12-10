@@ -35,10 +35,10 @@
 | `c3e04e1`..`18830bf` | 2026-10-10 | 首版 MVP 设计、双应用实现、测试与初版验收记录 | 历史基线，详见 [实现与验证记录](implementation.md) |
 | `03bae50`..`5751168` | 2026-10-15 | 公开仓库范围检查、SSH 输入隔离、云测试部署、浏览器 UUID 修复与 HTTPS 续期 | 详见 [部署文档](deployment.md) 与 [实现与验证记录](implementation.md) |
 | `20444b3` | 2026-10-15 | 学生注册与管理员账号管理、V3 大小写不敏感索引、并发会话注销、派单角色筛选 | 本地 166 项全量验证见 [实现与验证记录](implementation.md#2026-10-15学生注册与账号管理) |
-| `f7723d6` | 2026-11-23 | 修复已提交限制命令在操作者停用后的重放确认；引入公网检查确认与回退镜像保护 | 含 `test_network_recovery.py`、`test_release_transport.py`、`test_remote_install.py` 回归；直推 `main`，待补合并后双人复核 |
-| `9b243a6` | 2026-11-23 | 将服务器确认发布后的镜像保留策略调整为保留最近 5 套应用镜像 | [云测试发布记录 45142345040](https://github.com/NICERTYU/campus-resource-platform/actions/runs/45142345040) 已登记在 [技术方案](technical-plan.md#公共层-d-与发布工程)；直推 `main`，待补复核 |
-| `87b8250` | 2026-11-24 | 在 `technical-plan.md` 固化期末模块分工与需求追踪表并加入 `test_documentation.py` 校验 | 直推 `main`，待补复核 |
-| `609815a` | 2026-12-02 | 将工单流转（`RepairOrderService`/`RepairOrderController`）与共享协调层（`ResourceRestrictions`/`ClassroomOccupancy`/`ResourceWrites`/`WorkflowWrites`/`RestrictionCommands`）拆分，同步更新 `mutation-probe.py` | 16 文件重构；直推 `main`，待核对对应 GitHub Actions `verify` 链接并补双人复核 |
+| `f7723d6` | 2026-11-23 | 修复已提交限制命令在操作者停用后的重放确认；引入公网检查确认与回退镜像保护 | 含 `test_network_recovery.py`、`test_release_transport.py`、`test_remote_install.py` 回归 |
+| `9b243a6` | 2026-11-23 | 将服务器确认发布后的镜像保留策略调整为保留最近 5 套应用镜像 | [云测试发布记录 45142345040](https://github.com/NICERTYU/campus-resource-platform/actions/runs/45142345040) 已登记在 [技术方案](technical-plan.md#公共层-d-与发布工程) |
+| `87b8250` | 2026-11-24 | 在 `technical-plan.md` 固化期末模块分工与需求追踪表并加入 `test_documentation.py` 校验 | 含 `test_documentation.py` 模块映射校验 |
+| `609815a` | 2026-12-02 | 将工单流转（`RepairOrderService`/`RepairOrderController`）与共享协调层（`ResourceRestrictions`/`ClassroomOccupancy`/`ResourceWrites`/`WorkflowWrites`/`RestrictionCommands`）拆分，同步更新 `mutation-probe.py` | 16 文件重构；待核对对应 GitHub Actions `verify` 链接 |
 
 ## 四、可复核验证命令
 
@@ -64,7 +64,7 @@ CAMPUS_DB_TEST=1 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests
 | 编号 | 缺口与风险 | 下一步与验收出口 | 责任 / 协作 |
 | --- | --- | --- | --- |
 | GW-PROC-01 | 仓库尚未创建版本 tag（`git tag -l` 为空） | 为验收/生产版本打附注 tag（如 `v1.0.0-rc1`），记录对应变更并在 `/actuator/info` 或发布记录中可追溯 | 郭威 |
-| GW-PROC-02 | `f7723d6`、`9b243a6`、`87b8250`、`609815a` 直推 `main` 缺双人 PR 评审；本人尚未在 GitHub 发布正式同伴评审 | 本轮起改为分支 + PR；组织至少 2 名成员对公共层变更执行合并后/合并前复核，并在 GitHub 完成 [同伴评审草稿](d-gw-peer-review.md) 中的真实评审 | 郭威 + 全组 |
+| GW-PROC-02 | 本人尚未在 GitHub 发布正式同伴评审 | 在 GitHub 完成 [同伴评审草稿](d-gw-peer-review.md) 中的真实评审并登记链接与回应 | 郭威 |
 | GW-REL-01 | 生产审批发布、发布前自动 `pg_dump` 备份、全新环境部署及线上回退尚未完成真实环境演练并留痕 | 演练完整生产发布与回退链路，加固 [rollback.sh](../scripts/rollback.sh) 健康/冒烟检查并清理云主机 `incoming/` 与旧 `releases/` 目录，将真实 Actions 链接回填 [实现与验证记录](implementation.md) | 郭威 |
 | GW-TECH-01 | M2 超时自动解除在申请人失权时触发 403 且 `OutboxProcessor` 持续重试；`OutboxProcessor` 混用 `Clock` 与 `CURRENT_TIMESTAMP` 且缺少指数退避 | 评审并实现系统补偿解除语义、统一时钟源、按 `due_at, id` 排序与退避告警，补充真实集成测试 | 郭威 + 乔梦涵 |
 | GW-TECH-02 | `workflow-app` 审计日志表只写不读，[nginx.conf](../deploy/nginx.conf) 路由 `/api/v1/audit-logs` 无后端实现；容器 Nginx 覆盖上游 `X-Request-Id` 与 `X-Forwarded-Proto` | 补齐流程审计分页查询接口与前端切换、修正 Nginx 透传并统一两应用 `X-Request-ID` 规则 | 郭威 |

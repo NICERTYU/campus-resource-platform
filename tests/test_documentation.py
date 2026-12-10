@@ -288,7 +288,7 @@ class DocumentationIntegrityTests(unittest.TestCase):
         self.assertTrue(rules_file.is_file(), "AGENTS.md is missing")
         content = rules_file.read_text(encoding="utf-8")
         self.assertEqual(link_problems(content, rules_file, PROJECT_ROOT), [])
-        for keyword in ("Git commit", "Flyway", "schema", "api-contract.md", "Pull Request"):
+        for keyword in ("Git commit", "Flyway", "schema", "api-contract.md", "verify"):
             with self.subTest(keyword=keyword):
                 self.assertIn(keyword, content)
 

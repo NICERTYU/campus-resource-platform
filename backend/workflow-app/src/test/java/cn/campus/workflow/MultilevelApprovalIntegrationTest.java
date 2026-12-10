@@ -394,6 +394,101 @@ class MultilevelApprovalIntegrationTest {
     }
   }
 
+  @Test
+  void expiryCompensationUsesSystemReleaseAndOutboxBackoffUsesInjectedClock() throws Exception {
+    NOW.set(NOW.get().plus(Duration.ofDays(3)));
+    var a = parse(review(create(), "approve", "first", null));
+    long id = a.path("id").asLong();
+    REMOTE.set(503);
+    assertEquals(202, review(a, "approve", "final", null).statusCode());
+    var processor = new OutboxProcessor(repo, tx, client, clock, 5_000L);
+    // Still before the 5-second backoff window even though NOW is 3 days ahead of DB clock.
+    int callsAfterFirstFailure = CALLS.get();
+    NOW.set(NOW.get().plusSeconds(4));
+    processor.retry();
+    assertEquals(callsAfterFirstFailure, CALLS.get());
+    // Crossing 5s triggers attempt 2, which schedules a 10s exponential backoff.
+    NOW.set(NOW.get().plusSeconds(2));
+    processor.retry();
+    assertEquals(callsAfterFirstFailure + 1, CALLS.get());
+    NOW.set(NOW.get().plusSeconds(9));
+    processor.retry();
+    assertEquals(callsAfterFirstFailure + 1, CALLS.get());
+    // Expire the application; system compensation sends systemRelease=true and recovers cleanly.
+    db.update(
+        "UPDATE classroom_applications SET approval_deadline=? WHERE id=?",
+        OffsetDateTime.now(clock),
+        id);
+    REMOTE.set(200);
+    new ApplicationExpiryScanner(repo, service, clock).scan();
+    assertEquals("EXPIRED", state(id));
+    assertFalse(RESTRICTIONS.get(id).path("active").asBoolean());
+    assertTrue(RESTRICTIONS.get(id).path("systemRelease").asBoolean());
+    // Normal user-initiated withdrawal sends systemRelease=false.
+    var normal = parse(review(parse(review(create(), "approve", "first", null)), "approve", "final", null));
+    long normalId = normal.path("id").asLong();
+    assertFalse(RESTRICTIONS.get(normalId).path("systemRelease").asBoolean());
+    assertEquals(200, action(normalId, "withdraw", "applicant", Map.of(), null).statusCode());
+    assertFalse(RESTRICTIONS.get(normalId).path("systemRelease").asBoolean());
+  }
+
+  @Test
+  void auditLogsRequireAdminAndSupportPaginationAndColonRequestIds() throws Exception {
+    var created =
+        callWithRequestId(
+            "POST",
+            "/classroom-applications",
+            Map.of(
+                "classroomId",
+                1,
+                "startTime",
+                LocalDate.now(clock).plusDays(2) + "T09:00:00+08:00",
+                "endTime",
+                LocalDate.now(clock).plusDays(2) + "T10:00:00+08:00",
+                "purpose",
+                "audit check"),
+            "applicant",
+            "edge:wf-create-1");
+    assertEquals(201, created.statusCode(), created.body());
+    assertEquals("edge:wf-create-1", created.headers().firstValue("X-Request-ID").orElseThrow());
+    var approved = review(parse(created), "approve", "first", null);
+    assertEquals(200, approved.statusCode(), approved.body());
+    assertEquals(401, call("GET", "/audit-logs", null, null, null).statusCode());
+    assertEquals(403, call("GET", "/audit-logs", null, "applicant", null).statusCode());
+    assertEquals(403, call("GET", "/audit-logs", null, "other", null).statusCode());
+    assertEquals(400, call("GET", "/audit-logs?page=1&pageSize=201", null, "first", null).statusCode());
+    var page1 = call("GET", "/audit-logs?page=1&pageSize=1", null, "first", null);
+    assertEquals(200, page1.statusCode(), page1.body());
+    var rows1 = parse(page1);
+    assertEquals(1, rows1.size());
+    assertEquals("APPROVE_STEP", rows1.get(0).path("action").asText());
+    assertEquals("M2", rows1.get(0).path("sourceType").asText());
+    var page2 = call("GET", "/audit-logs?page=2&pageSize=1", null, "first", null);
+    assertEquals(200, page2.statusCode(), page2.body());
+    var rows2 = parse(page2);
+    assertEquals(1, rows2.size());
+    assertEquals("CREATE", rows2.get(0).path("action").asText());
+    assertEquals("edge:wf-create-1", rows2.get(0).path("requestId").asText());
+  }
+
+  HttpResponse<String> callWithRequestId(
+      String method, String path, Object body, String actor, String requestId) throws Exception {
+    var req =
+        HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/api/v1" + path))
+            .header("Content-Type", "application/json")
+            .header("X-Request-ID", requestId)
+            .header("X-CSRF-TOKEN", "valid");
+    if (actor != null) req.header("Cookie", "JSESSIONID=" + actor);
+    return browser.send(
+        req.method(
+                method,
+                body == null
+                    ? HttpRequest.BodyPublishers.noBody()
+                    : HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(body)))
+            .build(),
+        HttpResponse.BodyHandlers.ofString());
+  }
+
   void retryFromRestart() {
     db.update("UPDATE outbox SET due_at=CURRENT_TIMESTAMP-INTERVAL '1 second'");
     new OutboxProcessor(repo, tx, client, clock).retry();

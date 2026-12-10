@@ -91,6 +91,23 @@ class WorkflowRepository {
         requestId);
   }
 
+  List<AuditLog> auditLogs(int pageSize, long offset) {
+    return db.query(
+        "SELECT id,actor_id,source_type,source_id,action,request_id,created_at FROM audit_logs"
+            + " ORDER BY id DESC LIMIT ? OFFSET ?",
+        (r, n) ->
+            new AuditLog(
+                r.getLong("id"),
+                r.getLong("actor_id"),
+                r.getString("source_type"),
+                r.getLong("source_id"),
+                r.getString("action"),
+                r.getString("request_id"),
+                time(r, "created_at")),
+        pageSize,
+        offset);
+  }
+
   void history(
       long id,
       int step,
@@ -199,11 +216,12 @@ class WorkflowRepository {
       String requestId,
       String action,
       String previous,
-      String target) {
+      String target,
+      OffsetDateTime dueAt) {
     return db.queryForObject(
         """
         INSERT INTO outbox(source_type,source_id,version,active,classroom_id,start_time,end_time,
-          actor_id,request_id,action,previous_status,target_status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id
+          actor_id,request_id,action,previous_status,target_status,due_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id
         """,
         Long.class,
         type,
@@ -217,7 +235,8 @@ class WorkflowRepository {
         requestId,
         action,
         previous,
-        target);
+        target,
+        dueAt);
   }
 
   ApplicationView application(ResultSet r, int row) throws SQLException {

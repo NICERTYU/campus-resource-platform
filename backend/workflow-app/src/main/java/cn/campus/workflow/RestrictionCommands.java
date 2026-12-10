@@ -34,7 +34,8 @@ class RestrictionCommands {
         type.equals("M2")
             ? time(row, "start_time")
             : active ? null : time(row, "restriction_start");
-    if (start == null) start = OffsetDateTime.ofInstant(clock.instant(), ZoneOffset.UTC);
+    OffsetDateTime now = OffsetDateTime.ofInstant(clock.instant(), ZoneOffset.UTC);
+    if (start == null) start = now;
     OffsetDateTime end = type.equals("M2") ? time(row, "end_time") : null;
     repo.jdbc()
         .update(
@@ -60,7 +61,8 @@ class RestrictionCommands {
             requestId,
             action,
             string(row, "status"),
-            target);
+            target,
+            now);
     return new Mutation(type, id, intent);
   }
 }

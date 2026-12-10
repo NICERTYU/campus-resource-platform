@@ -54,6 +54,20 @@ class RulesTest {
     assertEquals("故障", Rules.text(" 故障 ", 100, true));
   }
 
+  @Test
+  void outboxBackoffGrowsExponentiallyWithFloorAndCap() {
+    assertEquals(5_000L, OutboxProcessor.backoffDelay(5_000L, 1).toMillis());
+    assertEquals(10_000L, OutboxProcessor.backoffDelay(5_000L, 2).toMillis());
+    assertEquals(20_000L, OutboxProcessor.backoffDelay(5_000L, 3).toMillis());
+    assertEquals(40_000L, OutboxProcessor.backoffDelay(5_000L, 4).toMillis());
+    assertEquals(80_000L, OutboxProcessor.backoffDelay(5_000L, 5).toMillis());
+    assertEquals(160_000L, OutboxProcessor.backoffDelay(5_000L, 6).toMillis());
+    assertEquals(300_000L, OutboxProcessor.backoffDelay(5_000L, 7).toMillis());
+    assertEquals(300_000L, OutboxProcessor.backoffDelay(5_000L, 20).toMillis());
+    assertEquals(100L, OutboxProcessor.backoffDelay(0L, 1).toMillis());
+    assertEquals(300_000L, OutboxProcessor.backoffDelay(Long.MAX_VALUE, 10).toMillis());
+  }
+
   private static OffsetDateTime time(String text) {
     return OffsetDateTime.parse(text);
   }

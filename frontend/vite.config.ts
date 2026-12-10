@@ -15,6 +15,7 @@ export default defineConfig(({ mode }) => ({
     proxy: {
       '/api/v1/classroom-applications': { target: 'http://localhost:8082' },
       '/api/v1/repair-orders': { target: 'http://localhost:8082' },
+      '/api/v1/audit-logs': { target: 'http://localhost:8082' },
       '/api': { target: 'http://localhost:8081' },
     },
   },

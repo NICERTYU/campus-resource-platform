@@ -4,7 +4,9 @@ import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.OffsetDateTime;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
@@ -51,6 +53,19 @@ class ClassroomOccupancy {
         stamp(end),
         stamp(start),
         stamp(clock.instant()));
+  }
+
+  Set<Long> occupiedSeats(long roomId, OffsetDateTime start, OffsetDateTime end) {
+    return new HashSet<>(
+        db.queryForList(
+            "SELECT DISTINCT r.seat_id FROM reservations r JOIN seats s ON s.id=r.seat_id"
+                + " WHERE s.classroom_id=? AND r.start_time<? AND r.end_time>?"
+                + " AND (r.status='CHECKED_IN' OR (r.status='PENDING' AND r.check_in_deadline>?))",
+            Long.class,
+            roomId,
+            stamp(end),
+            stamp(start),
+            stamp(clock.instant())));
   }
 
   boolean liveRecords(long room) {

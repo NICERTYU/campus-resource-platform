@@ -1351,6 +1351,108 @@ class ResourceIntegrationTest {
             .statusCode());
   }
 
+  @Test
+  void systemReleaseReleasesM2RestrictionEvenAfterApplicantIsDisabledOrDemoted() {
+    long adminId = user("admin").id();
+    long applicantId = user("applicant").id();
+    assertTrue(restrictions.restriction("M2", 901, restriction(1, true, adminId)).applied());
+    assertFalse(
+        service
+            .availability(user("student"), 1, from(), from().plusHours(1), null)
+            .getFirst()
+            .available());
+    db.update("UPDATE users SET enabled=false WHERE id=?", applicantId);
+    db.update("DELETE FROM user_roles WHERE user_id=?", applicantId);
+    assertEquals(
+        403,
+        assertThrows(
+                ApiError.class,
+                () ->
+                    restrictions.restriction(
+                        "M2",
+                        901,
+                        new RestrictionInput(
+                            2, false, 1, from(), from().plusHours(1), applicantId, "normal-rel")))
+            .status);
+    assertEquals(
+        400,
+        assertThrows(
+                ApiError.class,
+                () ->
+                    restrictions.restriction(
+                        "M2",
+                        902,
+                        new RestrictionInput(
+                            1,
+                            true,
+                            1,
+                            from(),
+                            from().plusHours(1),
+                            applicantId,
+                            "bad-sys-activate",
+                            true)))
+            .status);
+    assertEquals(
+        400,
+        assertThrows(
+                ApiError.class,
+                () ->
+                    restrictions.restriction(
+                        "M3",
+                        902,
+                        new RestrictionInput(
+                            1, false, 1, from(), null, applicantId, "bad-sys-m3", true)))
+            .status);
+    RestrictionInput compensation =
+        new RestrictionInput(
+            2, false, 1, from(), from().plusHours(1), applicantId, "m2-expire-901", true);
+    var released = restrictions.restriction("M2", 901, compensation);
+    assertTrue(released.applied());
+    assertFalse(released.active());
+    assertEquals(2, released.version());
+    assertTrue(
+        service
+            .availability(user("student"), 1, from(), from().plusHours(1), null)
+            .getFirst()
+            .available());
+    var replay = restrictions.restriction("M2", 901, compensation);
+    assertFalse(replay.applied());
+    assertFalse(replay.active());
+    assertEquals(2, replay.version());
+    assertEquals(
+        1,
+        db.queryForObject(
+            "SELECT count(*) FROM audit_logs WHERE object_type='M2' AND object_id=901"
+                + " AND action='RESTRICTION_RELEASED' AND actor_id IS NULL AND request_id='m2-expire-901'",
+            Integer.class));
+  }
+
+  @Test
+  void requestIdAcceptsColonAndEnforcesUnifiedMaxLength() throws Exception {
+    var client = HttpClient.newHttpClient();
+    var withColon =
+        client.send(
+            HttpRequest.newBuilder(URI.create(base + "/api/v1/auth/csrf"))
+                .header("X-Request-ID", "edge:trace-01")
+                .GET()
+                .build(),
+            HttpResponse.BodyHandlers.ofString());
+    assertEquals(200, withColon.statusCode());
+    assertEquals("edge:trace-01", withColon.headers().firstValue("X-Request-ID").orElseThrow());
+    String tooLong = "a".repeat(65);
+    var replaced =
+        client.send(
+            HttpRequest.newBuilder(URI.create(base + "/api/v1/auth/csrf"))
+                .header("X-Request-ID", tooLong)
+                .GET()
+                .build(),
+            HttpResponse.BodyHandlers.ofString());
+    assertEquals(200, replaced.statusCode());
+    String echoed = replaced.headers().firstValue("X-Request-ID").orElseThrow();
+    assertNotEquals(tooLong, echoed);
+    assertTrue(echoed.length() <= 64);
+  }
+
   HttpClient login(String username) throws Exception {
     var cookies = new CookieManager(null, CookiePolicy.ACCEPT_ALL);
     var client = HttpClient.newBuilder().cookieHandler(cookies).build();

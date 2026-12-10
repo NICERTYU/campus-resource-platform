@@ -53,14 +53,17 @@ class ResourceRestrictions {
         || input.startTime() == null
         || input.requestId() == null
         || !input.requestId().matches("[A-Za-z0-9._:-]{1,100}")) throw ApiError.bad("限制命令参数不正确");
+    boolean systemRelease = Boolean.TRUE.equals(input.systemRelease());
+    if (systemRelease && (!type.equals("M2") || input.active()))
+      throw ApiError.bad("系统补偿仅支持解除 M2 占用");
     if (type.equals("M2")) TimeRules.interval(input.startTime(), input.endTime());
     else if (input.endTime() != null) throw ApiError.bad("维修限制的结束时间应为空");
     return tx.execute(
         status -> {
           writes.advisory("restriction:" + type + ":" + sourceId);
           occupancy.lockRoom(input.classroomId());
-          String digest =
-              writes.hash(
+          var digestParts =
+              new java.util.ArrayList<Object>(
                   Arrays.asList(
                       type,
                       sourceId,
@@ -70,6 +73,8 @@ class ResourceRestrictions {
                       input.startTime().toInstant(),
                       input.endTime() == null ? null : input.endTime().toInstant(),
                       input.actorId()));
+          if (systemRelease) digestParts.add("SYSTEM_RELEASE");
+          String digest = writes.hash(digestParts);
           var existing =
               db.queryForList(
                   "SELECT version,active,classroom_id,command_hash,start_time FROM restrictions"
@@ -84,12 +89,24 @@ class ResourceRestrictions {
             // even if the original actor's account has since changed.
             return new RestrictionResult(input.version(), (Boolean) row.get("active"), false);
           }
-          User actor = resources.user(input.actorId());
-          if (type.equals("M2")) {
-            if (input.active()) resources.require(actor, "ADMIN");
-            else if (!actor.has("APPLICANT") && !actor.has("ADMIN")) throw ApiError.forbidden();
-          } else if (!input.active()) resources.require(actor, "ADMIN");
-          else if (!actor.has("TECHNICIAN") && !actor.has("ADMIN")) throw ApiError.forbidden();
+          Long auditActorId;
+          long restrictionActorId;
+          User actor = null;
+          if (systemRelease) {
+            if (db.queryForList("SELECT id FROM users WHERE id=?", Long.class, input.actorId())
+                .isEmpty()) throw ApiError.missing();
+            auditActorId = null;
+            restrictionActorId = input.actorId();
+          } else {
+            actor = resources.user(input.actorId());
+            if (type.equals("M2")) {
+              if (input.active()) resources.require(actor, "ADMIN");
+              else if (!actor.has("APPLICANT") && !actor.has("ADMIN")) throw ApiError.forbidden();
+            } else if (!input.active()) resources.require(actor, "ADMIN");
+            else if (!actor.has("TECHNICIAN") && !actor.has("ADMIN")) throw ApiError.forbidden();
+            auditActorId = actor.id();
+            restrictionActorId = actor.id();
+          }
           if (row != null) {
             long version = ((Number) row.get("version")).longValue();
             if (((Number) row.get("classroom_id")).longValue() != input.classroomId())
@@ -150,14 +167,14 @@ class ResourceRestrictions {
               stamp(start),
               stamp(input.endTime()),
               digest,
-              actor.id(),
+              restrictionActorId,
               input.requestId(),
               stamp(clock.instant()),
               input.active() ? null : stamp(clock.instant()));
           if (type.equals("M3") && input.active())
             resources.sweepLocked(input.classroomId(), input.requestId());
           writes.audit(
-              actor.id(),
+              auditActorId,
               input.active() ? "RESTRICTION_ESTABLISHED" : "RESTRICTION_RELEASED",
               type,
               sourceId,

@@ -247,6 +247,10 @@ class SystemHttpAcceptance(unittest.TestCase):
         restricted = next(room for room in rooms if room["department"] == "CS")
         query = urllib.parse.urlencode({"classroomId": restricted["id"], "startTime": self.start.isoformat(), "endTime": self.end.isoformat()})
         self.assertEqual(self.outsider.request("GET", "/seats/availability?" + query)[0], 403)
+        self.assertEqual(self.student.request("GET", "/audit-logs")[0], 403)
+        status, workflow_logs = self.admin.request("GET", "/audit-logs?page=1&pageSize=10")
+        self.assertEqual(status, 200, workflow_logs)
+        self.assertTrue(any(row["sourceType"] == "M2" and row["sourceId"] == application["id"] for row in workflow_logs))
 
     def test_T14_repair_start_racing_booking_blocks_subsequent_requests(self):
         status, repair = self.student.request("POST", "/repair-orders", {

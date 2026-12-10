@@ -58,7 +58,10 @@ class SecurityConfig {
   }
 
   @Bean
-  SecurityFilterChain security(HttpSecurity http, HttpSessionCsrfTokenRepository csrf)
+  SecurityFilterChain security(
+      HttpSecurity http,
+      HttpSessionCsrfTokenRepository csrf,
+      tools.jackson.databind.ObjectMapper json)
       throws Exception {
     http.csrf(
             c ->
@@ -80,10 +83,10 @@ class SecurityConfig {
         .exceptionHandling(
             e ->
                 e.authenticationEntryPoint(
-                        (req, res, error) -> write(req, res, 401, "UNAUTHENTICATED", "请先登录"))
+                        (req, res, error) -> write(json, req, res, 401, "UNAUTHENTICATED", "请先登录"))
                     .accessDeniedHandler(
                         (req, res, error) ->
-                            write(req, res, 403, "FORBIDDEN", "没有权限或 CSRF Token 无效")))
+                            write(json, req, res, 403, "FORBIDDEN", "没有权限或 CSRF Token 无效")))
         .formLogin(c -> c.disable())
         .httpBasic(c -> c.disable())
         .logout(c -> c.disable());
@@ -91,6 +94,7 @@ class SecurityConfig {
   }
 
   private static void write(
+      tools.jackson.databind.ObjectMapper json,
       HttpServletRequest request,
       jakarta.servlet.http.HttpServletResponse response,
       int status,
@@ -101,9 +105,7 @@ class SecurityConfig {
     response.setContentType("application/json;charset=UTF-8");
     response
         .getWriter()
-        .write(
-            new com.fasterxml.jackson.databind.ObjectMapper()
-                .writeValueAsString(ApiErrors.body(code, message, request)));
+        .write(json.writeValueAsString(ApiErrors.body(code, message, request)));
   }
 }
 

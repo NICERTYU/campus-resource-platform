@@ -50,6 +50,8 @@ M2 新申请使用两级审批及版本校验，完整状态矩阵、请求示�
 - `POST /repair-orders/{id}/assign`：首次派单 `{technicianId}`，改派 `{technicianId,reason,expectedTechnicianId}`；`/start` 空对象，`/complete` `{note}`，`/accept` `{comment}`，`/return` `{comment}`（返修原因必填）。
 - 工单：`{id,classroomId,classroomName,reporterId,reporterName,technicianId,technicianName,description,status,note,comment,pendingAction,lastError,createdAt,repairDeadline}`。旧工单截止时间可暂为空，由扫描器按原始上报时间补齐。状态 `REPORTED,ASSIGNED,PROCESSING,IN_PROGRESS,AWAITING_ACCEPTANCE,ACCEPTED`。
 - 列表：管理员看全部，申请人仅自己，工单上报人或分派维修人员可查看。维修人员只能处理分派自己的工单。
+- `GET /audit-logs?page=1&pageSize=50` → 仅 `ADMIN` 可访问，按 ID 倒序分页返回流程应用（M2/M3）操作日志 `[{id,actorId,sourceType,sourceId,action,requestId,createdAt}]`；非管理员返回 403，越界分页返回 400。
+- 两应用统一接受并回传 `[A-Za-z0-9._:-]{1,64}` 格式的 `X-Request-ID`；容器入口 Nginx 在上游已提供 `X-Request-Id` / `X-Forwarded-Proto` 时保持透传，缺失时回退为自身 `$request_id` 与 `$scheme`。
 
 ### M2 页面消费与错误反馈
 
@@ -78,10 +80,10 @@ M3-04 验证上报至评价闭环、返修/改派、重复和并发、超时恢�
 - `POST /internal/v1/identity` `{cookie,csrfToken,write}` → 用户。资源应用解析 JSESSIONID 并检查实际 Session；write=true 时核对该 Session 的 CSRF。流程应用每次将收到的 Cookie/CSRF 转交验证，不接受客户端自报身份。
 - `GET /internal/v1/classrooms/{id}` → 教室；`GET /internal/v1/users` → 可用于分派的用户。流程应用校验院系/资格。
 - 分派维修人员时使用 `/internal/v1/users?role=TECHNICIAN`，先按有效角色筛选，不因前200个学生账号占用名额而漏掉新维修人员。
-- `PUT /internal/v1/restrictions/{sourceType}/{sourceId}`，请求 `{version,active,classroomId,startTime,endTime,actorId,requestId}`，M2 使用申请区间，M3 建立时使用服务端当前时间且 endTime=null。
+- `PUT /internal/v1/restrictions/{sourceType}/{sourceId}`，请求 `{version,active,classroomId,startTime,endTime,actorId,requestId,systemRelease?}`，M2 使用申请区间，M3 建立时使用服务端当前时间且 endTime=null。`systemRelease` 默认为 `false`（缺省兼容历史调用方）；仅当 `sourceType=M2` 且 `active=false`（系统审批超时自动补偿）时允许传 `true`，用于其他来源或 `active=true` 返回 400。
 - 返回 `{version,active,applied}`。相同版本同参数幂等；旧版本不执行并返回现有版本；相同版本不同内容409；解除保留版本墓碑。M2 创建检查个人预约、其他M2及M3；M3允许既有记录及多来源并存。来源归属教室不能变更。内部身份与命令响应携带请求标识。
-- 已提交的命令可由持有模块密钥的流程服务重发确认。来源、版本、有效状态、教室、时间和操作者一致时，资源服务返回当前结果和 `applied=false`，即使原操作者后来被停用或失去角色也适用。确认不修改限制或追加审计。新版本和不匹配的命令仍要按当前权限校验。
+- 已提交的命令可由持有模块密钥的流程服务重发确认。来源、版本、有效状态、教室、时间和操作者一致时，资源服务返回当前结果和 `applied=false`，即使原操作者后来被停用或失去角色也适用。确认不修改限制或追加审计。对于 `systemRelease=true` 的 M2 超时补偿解除，凭有效 `X-Module-Key` 与已存在的原始申请人 `actorId` 允许释放占用并记录系统审计（`actor_id=null`），即使该申请人此后已被停用或移除角色也不阻塞释放。其他新版本和不匹配的命令仍按当前权限校验。
 
-跨应用操作先落库 outbox，网络在本地事务外，再提交最终状态。网络/5xx失败保留 pendingAction/lastError，每5秒重试。新两级M2的409资源冲突也保持PROCESSING并重试，超过审批期限后转为解除补偿；旧单级M2及M3的确定性资源冲突回到先前状态。解除使用递增版本，不允许旧建立请求重新生效；被超时或撤销替代的旧意图为SUPERSEDED。
+跨应用操作先落库 outbox，网络在本地事务外，再提交最终状态。网络/5xx失败保留 pendingAction/lastError，按应用统一 `Clock` 执行指数退避重试（默认基础间隔 5 秒、上限 5 分钟，按 `due_at, id` 顺序扫描避免单条失败阻塞后续记录）。新两级M2的409资源冲突也保持PROCESSING并重试，超过审批期限后转为系统补偿解除（`systemRelease=true`）；旧单级M2及M3的确定性资源冲突回到先前状态。解除使用递增版本，不允许旧建立请求重新生效；被超时或撤销替代的旧意图为SUPERSEDED。
 
 M3增量验证（2026-11-03）：Java 21/PostgreSQL 18.6双后端91项、前端99项、真实HTTP/故障恢复/数据库隔离21项及Chromium主流程4项通过。覆盖旧库迁移、时间边界、并发防重、真实进程重启、失败回滚、跨页失败隔离、锁定工单跳过及查询权限。初始派单沿用旧请求指纹，兼容历史幂等结果。外部推送未接入；人工评审和远端CI尚未验证。

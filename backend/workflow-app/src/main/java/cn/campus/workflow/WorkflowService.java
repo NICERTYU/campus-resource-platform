@@ -202,6 +202,11 @@ class WorkflowService {
     return repo.history(user, id);
   }
 
+  List<AuditLog> auditLogs(User user, int page, int pageSize) {
+    Rules.admin(user);
+    return repo.auditLogs(pageSize, Rules.pageOffset(page, pageSize));
+  }
+
   private void checkRevision(Map<String, Object> row, Long revision) {
     if (revision == null && number(row, "total_steps") == 1) return;
     if (revision == null) throw ApiException.bad("审批操作必须提供 revision");

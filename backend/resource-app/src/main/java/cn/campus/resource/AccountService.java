@@ -130,17 +130,44 @@ class AccountService {
       throw ApiError.bad("分页参数不正确");
     String search = query == null ? "" : query.trim();
     if (search.length() > 120) throw ApiError.bad("搜索内容不能超过120字符");
-    return db
-        .queryForList(
-            "SELECT id FROM users WHERE strpos(lower(username),lower(?))>0"
-                + " OR strpos(lower(display_name),lower(?))>0 ORDER BY id LIMIT ? OFFSET ?",
-            Long.class,
-            search,
-            search,
-            pageSize,
-            ((long) page - 1) * pageSize)
-        .stream()
-        .map(this::account)
+    var grouped = new LinkedHashMap<Long, Account>();
+    db.query(
+        "SELECT u.id,u.username,u.display_name,u.department,u.enabled,r.role FROM ("
+            + "SELECT id,username,display_name,department,enabled FROM users"
+            + " WHERE strpos(lower(username),lower(?))>0 OR strpos(lower(display_name),lower(?))>0"
+            + " ORDER BY id LIMIT ? OFFSET ?) u LEFT JOIN user_roles r ON r.user_id=u.id"
+            + " ORDER BY u.id,r.role",
+        rs -> {
+          long id = rs.getLong("id");
+          Account existing = grouped.get(id);
+          if (existing == null) {
+            existing =
+                new Account(
+                    id,
+                    rs.getString("username"),
+                    rs.getString("display_name"),
+                    rs.getString("department"),
+                    new ArrayList<>(),
+                    rs.getBoolean("enabled"));
+            grouped.put(id, existing);
+          }
+          String role = rs.getString("role");
+          if (role != null) existing.roles().add(role);
+        },
+        search,
+        search,
+        pageSize,
+        ((long) page - 1) * pageSize);
+    return grouped.values().stream()
+        .map(
+            a ->
+                new Account(
+                    a.id(),
+                    a.username(),
+                    a.displayName(),
+                    a.department(),
+                    List.copyOf(a.roles()),
+                    a.enabled()))
         .toList();
   }
 

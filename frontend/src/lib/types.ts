@@ -171,9 +171,13 @@ export interface Violation {
 }
 export interface Audit {
   id: number
-  actorId?: number
-  actorName?: string
+  actorId?: number | null
+  actorName?: string | null
   action: string
+  objectType?: string
+  objectId?: number | null
+  sourceType?: string
+  sourceId?: number
   targetType?: string
   targetId?: number
   requestId: string

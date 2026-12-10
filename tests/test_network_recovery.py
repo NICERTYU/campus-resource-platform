@@ -94,7 +94,7 @@ class RealNetworkRecovery(unittest.TestCase):
         cls.env.update({"DB_URL": "jdbc:postgresql://127.0.0.1:%s/campus?currentSchema=%s" % (cls.env.get("DB_PORT", "54329"), cls.schema),
                         "DB_USERNAME": "campus_workflow", "DB_PASSWORD": cls.env["WORKFLOW_DB_PASSWORD"],
                         "RESOURCE_URL": "http://127.0.0.1:%s" % cls.proxy.server_port, "RETRY_DELAY_MS": "250",
-                        "M3_REPAIR_SCAN_MS": "250"})
+                        "M2_EXPIRY_SCAN_MS": "250", "M3_REPAIR_SCAN_MS": "250"})
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             cls.port = listener.getsockname()[1]
@@ -361,6 +361,58 @@ class RealNetworkRecovery(unittest.TestCase):
         self.assertEqual(self.source_count(application), 1)
         self.assertEqual(self.request("POST", "/classroom-applications/%s/withdraw" % application["id"], {})[0], 200)
         self.assertEqual(self.source_count(application), 0)
+
+    def test_M2_expired_processing_releases_even_after_applicant_is_disabled(self):
+        username = "expire_app_" + uuid.uuid4().hex[:8]
+        profile = {"displayName": "超时补偿测试申请人", "department": "CS", "roles": ["APPLICANT"]}
+        status, account = self.admin.request("POST", "/admin/accounts", {
+            **profile, "username": username, "password": "Campus123!", "enabled": True})
+        self.assertEqual(status, 201, account)
+        account_path = "/admin/accounts/%s" % account["id"]
+        self.addCleanup(self.admin.request, "PUT", account_path, {**profile, "enabled": False})
+        applicant = Client(username)
+
+        status, room = self.admin.request("POST", "/admin/classrooms", {
+            "name": "M2超时补偿-" + uuid.uuid4().hex[:8], "building": "测试楼", "floor": 1,
+            "department": "CS", "openTime": "08:00", "closeTime": "22:00", "enabled": True})
+        self.assertIn(status, (200, 201), room)
+        self.room_ids.append(room["id"])
+        start = (dt.datetime.now(SHANGHAI) + dt.timedelta(days=3)).replace(hour=14, minute=0, second=0, microsecond=0)
+        status, record = self.request("POST", "/classroom-applications", {
+            "classroomId": room["id"], "startTime": start.isoformat(),
+            "endTime": (start + dt.timedelta(hours=1)).isoformat(), "purpose": "停用申请人超时释放"},
+            client=applicant)
+        self.assertEqual(status, 201, record)
+        self.source_ids.append(record["id"])
+        if record.get("totalSteps", 1) > 1:
+            status, record = self.request("POST", "/classroom-applications/%s/approve" % record["id"],
+                                          {"comment": "初审通过", "revision": record["revision"]})
+            self.assertEqual(status, 200, record)
+
+        FaultProxy.mode = "response-lost"
+        status, record = self.request("POST", "/classroom-applications/%s/approve" % record["id"],
+                                      {"comment": "终审通过", "revision": record["revision"]}, key=uuid.uuid4().hex)
+        self.assertEqual(status, 202, record)
+        self.assertEqual(self.source_count(record), 1)
+        self.stop()
+        status, updated = self.admin.request("PUT", account_path, {**profile, "enabled": False})
+        self.assertEqual(status, 200, updated)
+        self.sql("UPDATE %s.classroom_applications SET approval_deadline=CURRENT_TIMESTAMP-INTERVAL '1 minute' WHERE id=%s"
+                 % (self.schema, record["id"]))
+        FaultProxy.mode = "normal"
+        self.launch()
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            status, records = self.request("GET", "/classroom-applications?pageSize=200")
+            self.assertEqual(status, 200, records)
+            current = next(row for row in records if row["id"] == record["id"])
+            if current["status"] == "EXPIRED":
+                break
+            time.sleep(0.2)
+        else:
+            self.fail("M2 expired application did not release after applicant was disabled")
+        self.assertEqual(self.source_count(record), 0)
+        self.assertEqual(int(self.sql("SELECT version FROM resource.restrictions WHERE source_type='M2' AND source_id=%s" % record["id"])), 2)
 
 
 if __name__ == "__main__":

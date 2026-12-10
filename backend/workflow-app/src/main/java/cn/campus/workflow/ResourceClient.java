@@ -51,6 +51,8 @@ class ResourceClient {
   }
 
   RestrictionAck restriction(Intent intent) {
+    boolean systemRelease =
+        "M2".equals(intent.type()) && !intent.active() && "EXPIRE".equals(intent.action());
     return send(
         "PUT",
         "/internal/v1/restrictions/" + intent.type() + "/" + intent.sourceId(),
@@ -61,7 +63,8 @@ class ResourceClient {
             intent.start(),
             intent.end(),
             intent.actorId(),
-            intent.requestId()),
+            intent.requestId(),
+            systemRelease),
         intent.requestId(),
         RestrictionAck.class);
   }

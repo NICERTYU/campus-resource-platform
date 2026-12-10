@@ -20,7 +20,7 @@ class RequestIds extends OncePerRequestFilter {
       HttpServletRequest req, HttpServletResponse res, FilterChain chain)
       throws ServletException, IOException {
     String id = req.getHeader("X-Request-ID");
-    if (id == null || !id.matches("[A-Za-z0-9._:-]{1,100}")) id = UUID.randomUUID().toString();
+    if (id == null || !id.matches("[A-Za-z0-9._:-]{1,64}")) id = UUID.randomUUID().toString();
     req.setAttribute("campusRequestId", id);
     res.setHeader("X-Request-ID", id);
     chain.doFilter(req, res);

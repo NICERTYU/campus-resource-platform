@@ -42,7 +42,7 @@ class IdentityFilter extends OncePerRequestFilter {
       throws ServletException, IOException {
     String supplied = request.getHeader("X-Request-ID");
     String requestId =
-        supplied != null && supplied.matches("[A-Za-z0-9._-]{1,64}")
+        supplied != null && supplied.matches("[A-Za-z0-9._:-]{1,64}")
             ? supplied
             : UUID.randomUUID().toString();
     request.setAttribute("requestId", requestId);

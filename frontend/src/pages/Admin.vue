@@ -47,15 +47,17 @@ const seatForm = ref({
   enabled: true,
 })
 const logPager = usePagination()
+const logSource = ref<'resource' | 'workflow'>('resource')
 const logsLoading = ref(false)
 let logsGeneration = 0
 async function loadLogs(target = logPager.page) {
   if (!Number.isInteger(target) || target < 1) return
   const generation = ++logsGeneration
+  const endpoint = logSource.value === 'workflow' ? '/audit-logs' : '/admin/audit-logs'
   logsLoading.value = true
   error.value = ''
   try {
-    const result = await request<Audit[]>(`/admin/audit-logs?${logPager.query(target)}`)
+    const result = await request<Audit[]>(`${endpoint}?${logPager.query(target)}`)
     if (generation === logsGeneration) {
       logs.value = result
       logPager.accept(target, result.length)
@@ -65,6 +67,19 @@ async function loadLogs(target = logPager.page) {
   } finally {
     if (generation === logsGeneration) logsLoading.value = false
   }
+}
+function switchLogSource(source: 'resource' | 'workflow') {
+  if (logSource.value === source) return
+  logSource.value = source
+  logPager.reset()
+  logs.value = []
+  void loadLogs(1)
+}
+function auditTarget(row: Audit) {
+  const kind = row.sourceType || row.objectType || row.targetType
+  const id = row.sourceId ?? row.objectId ?? row.targetId
+  if (!kind) return '-'
+  return id == null ? kind : `${kind} #${id}`
 }
 watch(tab, () => {
   if (tab.value === 'audit') {
@@ -374,15 +389,39 @@ onMounted(load)
         ></el-table
       ></template
     ><template v-else
-      ><p class="muted">关键操作记录用于追踪与核对；请求编号可帮助定位问题。</p>
+      ><div class="table-toolbar">
+        <div>
+          <h3>
+            {{
+              logSource === 'workflow'
+                ? '流程应用操作日志（M2 / M3）'
+                : '资源应用操作日志（D / M1）'
+            }}
+          </h3>
+          <p class="muted">关键操作记录用于追踪与核对；请求编号可帮助跨应用定位问题。</p>
+        </div>
+        <div class="inline-fields">
+          <el-button
+            :type="logSource === 'resource' ? 'primary' : 'default'"
+            @click="switchLogSource('resource')"
+            >资源应用日志</el-button
+          ><el-button
+            :type="logSource === 'workflow' ? 'primary' : 'default'"
+            @click="switchLogSource('workflow')"
+            >流程应用日志</el-button
+          >
+        </div>
+      </div>
       <el-table :data="logs" empty-text="暂无操作日志"
-        ><el-table-column label="操作" min-width="170"
+        ><el-table-column label="操作" min-width="150"
           ><template #default="{ row }">{{
             actionLabel[row.action] ?? row.action
           }}</template></el-table-column
+        ><el-table-column label="对象" width="130"
+          ><template #default="{ row }">{{ auditTarget(row) }}</template></el-table-column
         ><el-table-column label="操作者" width="120"
           ><template #default="{ row }">{{
-            row.actorName || '系统任务'
+            row.actorName || (row.actorId != null ? `账号 #${row.actorId}` : '系统任务')
           }}</template></el-table-column
         ><el-table-column label="记录时间" min-width="160"
           ><template #default="{ row }">{{ dateTime(row.createdAt) }}</template></el-table-column

@@ -14,6 +14,10 @@ class DeploymentBoundaryTests(unittest.TestCase):
         self.assertRegex(config, r"location\s+/actuator/\s*\{\s*return 404;")
         self.assertIn("proxy_pass http://workflow:8082", config)
         self.assertIn("proxy_pass http://resource:8081", config)
+        self.assertIn("map $http_x_request_id $campus_request_id", config)
+        self.assertIn("map $http_x_forwarded_proto $campus_forwarded_proto", config)
+        self.assertEqual(config.count("proxy_set_header X-Request-Id $campus_request_id;"), 2)
+        self.assertEqual(config.count("proxy_set_header X-Forwarded-Proto $campus_forwarded_proto;"), 2)
 
     def test_database_and_module_ports_not_published(self):
         config = (ROOT / "deploy/compose.yml").read_text()

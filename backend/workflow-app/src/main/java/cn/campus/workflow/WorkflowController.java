@@ -34,6 +34,14 @@ class WorkflowController {
     return service.applicationHistory(user, id);
   }
 
+  @GetMapping("/audit-logs")
+  List<AuditLog> auditLogs(
+      @RequestAttribute User user,
+      @RequestParam(defaultValue = "1") int page,
+      @RequestParam(defaultValue = "50") int pageSize) {
+    return service.auditLogs(user, page, pageSize);
+  }
+
   @PostMapping("/classroom-applications")
   ResponseEntity<String> createApplication(
       @RequestAttribute User user,

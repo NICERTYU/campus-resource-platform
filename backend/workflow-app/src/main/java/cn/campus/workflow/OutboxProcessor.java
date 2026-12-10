@@ -4,11 +4,14 @@ import static cn.campus.workflow.Model.*;
 import static cn.campus.workflow.WorkflowRepository.*;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.support.TransactionTemplate;
@@ -16,31 +19,55 @@ import org.springframework.transaction.support.TransactionTemplate;
 @Component
 class OutboxProcessor {
   private static final Logger LOG = LoggerFactory.getLogger(OutboxProcessor.class);
+  static final long DEFAULT_BACKOFF_BASE_MS = 5_000L;
+  static final long MAX_BACKOFF_MS = 300_000L;
   private final WorkflowRepository repo;
   private final TransactionTemplate tx;
   private final ResourceClient resource;
   private final Clock clock;
+  private final long retryDelayMs;
 
   OutboxProcessor(
       WorkflowRepository repo, TransactionTemplate tx, ResourceClient resource, Clock clock) {
+    this(repo, tx, resource, clock, DEFAULT_BACKOFF_BASE_MS);
+  }
+
+  @Autowired
+  OutboxProcessor(
+      WorkflowRepository repo,
+      TransactionTemplate tx,
+      ResourceClient resource,
+      Clock clock,
+      @Value("${workflow.retry-delay-ms:5000}") long retryDelayMs) {
     this.repo = repo;
     this.tx = tx;
     this.resource = resource;
     this.clock = clock;
+    this.retryDelayMs = Math.min(Math.max(100L, retryDelayMs), DEFAULT_BACKOFF_BASE_MS);
+  }
+
+  static Duration backoffDelay(long baseDelayMs, int attempts) {
+    long base = Math.min(Math.max(100L, baseDelayMs), MAX_BACKOFF_MS);
+    int shift = Math.min(Math.max(attempts - 1, 0), 6);
+    long millis = Math.min(base << shift, MAX_BACKOFF_MS);
+    return Duration.ofMillis(millis);
   }
 
   @Scheduled(
       fixedDelayString = "${workflow.retry-delay-ms:5000}",
       initialDelayString = "${workflow.retry-delay-ms:5000}")
   void retry() {
+    OffsetDateTime now = OffsetDateTime.ofInstant(clock.instant(), ZoneOffset.UTC);
     var ids =
         repo.jdbc()
             .queryForList(
                 """
-                SELECT id FROM outbox WHERE (status='PENDING' AND due_at<=CURRENT_TIMESTAMP)
-                    OR (status='SENDING' AND lease_until<CURRENT_TIMESTAMP) ORDER BY id LIMIT 100
+                SELECT id FROM outbox WHERE (status='PENDING' AND due_at<=?)
+                    OR (status='SENDING' AND lease_until<?) ORDER BY due_at, id LIMIT 100
                 """,
-                Long.class);
+                Long.class,
+                now,
+                now);
     for (long id : ids) {
       try {
         process(id);
@@ -54,23 +81,28 @@ class OutboxProcessor {
     Intent intent =
         tx.execute(
             status -> {
+              OffsetDateTime now = OffsetDateTime.ofInstant(clock.instant(), ZoneOffset.UTC);
               var rows =
                   repo.jdbc()
                       .queryForList(
                           """
                           SELECT * FROM outbox WHERE id=? AND (status='PENDING' OR
-                            (status='SENDING' AND lease_until<CURRENT_TIMESTAMP)) FOR UPDATE SKIP LOCKED
+                            (status='SENDING' AND lease_until<?)) FOR UPDATE SKIP LOCKED
                           """,
-                          id);
+                          id,
+                          now);
               if (rows.isEmpty()) return null;
               var row = rows.getFirst();
               String token = UUID.randomUUID().toString();
+              int nextAttempts = ((Number) row.get("attempts")).intValue() + 1;
               repo.jdbc()
                   .update(
                       "UPDATE outbox SET"
-                          + " status='SENDING',attempt_token=?::uuid,lease_until=CURRENT_TIMESTAMP+INTERVAL"
-                          + " '10 seconds',attempts=attempts+1 WHERE id=?",
+                          + " status='SENDING',attempt_token=?::uuid,lease_until=?,attempts=?"
+                          + " WHERE id=?",
                       token,
+                      now.plusSeconds(10),
+                      nextAttempts,
                       id);
               return new Intent(
                   id,
@@ -86,7 +118,8 @@ class OutboxProcessor {
                   string(row, "action"),
                   string(row, "previous_status"),
                   string(row, "target_status"),
-                  token);
+                  token,
+                  nextAttempts);
             });
     if (intent == null) return;
     // This call is deliberately outside both local transactions. A lost response is retried with
@@ -140,12 +173,13 @@ class OutboxProcessor {
                           && error != null
                           && error.status == 409));
           if (error != null && (error.status >= 500 || m2Retry || approvalExpired)) {
+            Duration delay = backoffDelay(retryDelayMs, intent.attempts());
             repo.jdbc()
                 .update(
                     "UPDATE outbox SET"
                         + " status='PENDING',due_at=?,lease_until=NULL,last_error=?,error_code=?,error_status=?"
                         + " WHERE id=?",
-                    OffsetDateTime.ofInstant(clock.instant().plusSeconds(5), ZoneOffset.UTC),
+                    OffsetDateTime.ofInstant(clock.instant().plus(delay), ZoneOffset.UTC),
                     limit(error.getMessage()),
                     error.code,
                     error.status,
@@ -159,6 +193,18 @@ class OutboxProcessor {
                     limit(error.getMessage()),
                     intent.sourceId(),
                     intent.version());
+            if (intent.attempts() >= 5)
+              LOG.warn(
+                  "Outbox persistent retry id={} source={}/{} version={} action={} attempts={}"
+                      + " status={} nextDelayMs={}",
+                  intent.id(),
+                  intent.type(),
+                  intent.sourceId(),
+                  intent.version(),
+                  intent.action(),
+                  intent.attempts(),
+                  error.status,
+                  delay.toMillis());
             return;
           }
           String target = error == null ? intent.targetStatus() : intent.previousStatus();
@@ -204,6 +250,7 @@ class OutboxProcessor {
   }
 
   private static String limit(String message) {
+    if (message == null) return "";
     return message.substring(0, Math.min(1000, message.length()));
   }
 }

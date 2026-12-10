@@ -103,19 +103,45 @@ class ResourceService {
     if (role != null && !Set.of("STUDENT", "APPLICANT", "ADMIN", "TECHNICIAN").contains(role))
       throw ApiError.bad("角色不正确");
     if (role != null)
-      return db
-          .queryForList(
-              "SELECT u.id FROM users u WHERE u.enabled AND EXISTS"
-                  + " (SELECT 1 FROM user_roles r WHERE r.user_id=u.id AND r.role=?) ORDER BY u.id",
-              Long.class,
-              role)
-          .stream()
-          .map(this::user)
-          .toList();
-    return db
-        .queryForList("SELECT id FROM users WHERE enabled ORDER BY id LIMIT 200", Long.class)
-        .stream()
-        .map(this::user)
+      return collectUsers(
+          "SELECT u.id,u.username,u.display_name,u.department,r.role FROM ("
+              + "SELECT id,username,display_name,department FROM users WHERE enabled AND EXISTS"
+              + " (SELECT 1 FROM user_roles ur WHERE ur.user_id=users.id AND ur.role=?)"
+              + " ORDER BY id) u LEFT JOIN user_roles r ON r.user_id=u.id ORDER BY u.id,r.role",
+          role);
+    return collectUsers(
+        "SELECT u.id,u.username,u.display_name,u.department,r.role FROM ("
+            + "SELECT id,username,display_name,department FROM users WHERE enabled"
+            + " ORDER BY id LIMIT 200) u LEFT JOIN user_roles r ON r.user_id=u.id"
+            + " ORDER BY u.id,r.role");
+  }
+
+  private List<User> collectUsers(String sql, Object... args) {
+    var grouped = new LinkedHashMap<Long, User>();
+    db.query(
+        sql,
+        rs -> {
+          long id = rs.getLong("id");
+          User existing = grouped.get(id);
+          if (existing == null) {
+            existing =
+                new User(
+                    id,
+                    rs.getString("username"),
+                    rs.getString("display_name"),
+                    rs.getString("department"),
+                    new ArrayList<>());
+            grouped.put(id, existing);
+          }
+          String userRole = rs.getString("role");
+          if (userRole != null) existing.roles().add(userRole);
+        },
+        args);
+    return grouped.values().stream()
+        .map(
+            u ->
+                new User(
+                    u.id(), u.username(), u.displayName(), u.department(), List.copyOf(u.roles())))
         .toList();
   }
 
@@ -208,13 +234,13 @@ class ResourceService {
     TimeRules.reservation(start, end, maxHours(), now());
     TimeRules.opening(room, start, end);
     List<String> roomTypes = occupancy.restrictionTypes(roomId, start, end);
+    Set<Long> occupied = occupancy.occupiedSeats(roomId, start, end);
     return db.query(
         "SELECT * FROM seats WHERE classroom_id=? AND (?::boolean IS NULL OR has_power=?) ORDER BY"
             + " id LIMIT 200",
         (rs, n) -> {
           var types = new ArrayList<>(roomTypes);
-          boolean used = occupancy.occupied(rs.getLong("id"), start, end);
-          if (used) types.add("M1");
+          if (occupied.contains(rs.getLong("id"))) types.add("M1");
           if (!rs.getBoolean("enabled")) types.add("DISABLED");
           return new Availability(
               rs.getLong("id"),

@@ -76,7 +76,19 @@ final class Models {
       OffsetDateTime startTime,
       OffsetDateTime endTime,
       long actorId,
-      String requestId) {}
+      String requestId,
+      Boolean systemRelease) {
+    RestrictionInput(
+        long version,
+        boolean active,
+        long classroomId,
+        OffsetDateTime startTime,
+        OffsetDateTime endTime,
+        long actorId,
+        String requestId) {
+      this(version, active, classroomId, startTime, endTime, actorId, requestId, null);
+    }
+  }
 
   record RestrictionResult(long version, boolean active, boolean applied) {}
 }

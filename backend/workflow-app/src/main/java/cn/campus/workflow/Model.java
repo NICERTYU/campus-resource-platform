@@ -121,9 +121,19 @@ final class Model {
       OffsetDateTime startTime,
       OffsetDateTime endTime,
       long actorId,
-      String requestId) {}
+      String requestId,
+      Boolean systemRelease) {}
 
   record RestrictionAck(long version, boolean active, boolean applied) {}
+
+  record AuditLog(
+      long id,
+      long actorId,
+      String sourceType,
+      long sourceId,
+      String action,
+      String requestId,
+      OffsetDateTime createdAt) {}
 
   record Error(String code, String message, String requestId) {}
 
@@ -145,5 +155,6 @@ final class Model {
       String action,
       String previousStatus,
       String targetStatus,
-      String attemptToken) {}
+      String attemptToken,
+      int attempts) {}
 }

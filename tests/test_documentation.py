@@ -283,6 +283,31 @@ class DocumentationIntegrityTests(unittest.TestCase):
             with self.subTest(filename=document.name):
                 self.assertIn(document.resolve(), targets)
 
+    def test_agent_instructions_links_resolve_and_capture_core_rules(self):
+        rules_file = PROJECT_ROOT / "AGENTS.md"
+        self.assertTrue(rules_file.is_file(), "AGENTS.md is missing")
+        content = rules_file.read_text(encoding="utf-8")
+        self.assertEqual(link_problems(content, rules_file, PROJECT_ROOT), [])
+        for keyword in ("Git commit", "Flyway", "schema", "api-contract.md", "Pull Request"):
+            with self.subTest(keyword=keyword):
+                self.assertIn(keyword, content)
+
+    def test_layer_d_decision_record_is_linked_and_covers_governance_criteria(self):
+        decision = PROJECT_ROOT / "docs" / "layer-d-decision.md"
+        self.assertTrue(decision.is_file(), "docs/layer-d-decision.md is missing")
+        content = decision.read_text(encoding="utf-8")
+        self.assertEqual(link_problems(content, decision, PROJECT_ROOT), [])
+        for criterion in ("工作量均衡", "契约治理", "故障责任归属"):
+            with self.subTest(criterion=criterion):
+                self.assertIn(criterion, content)
+        plan = PROJECT_ROOT / "docs" / "technical-plan.md"
+        linked = {
+            local_target(destination, plan, PROJECT_ROOT)
+            for destination in markdown_destinations(plan.read_text(encoding="utf-8"))
+        }
+        self.assertIn(decision.resolve(), linked,
+                      "technical plan must link to the Layer D written decision record")
+
 
 if __name__ == "__main__":
     unittest.main()

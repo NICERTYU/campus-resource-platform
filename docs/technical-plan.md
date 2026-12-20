@@ -92,12 +92,14 @@ flowchart TD
 
 #### M1 座位预约
 
+M1 与公共层 D 同属资源应用的 `cn.campus.resource` 包。M1 负责预约生命周期、提醒规则与运营统计。公共层 D 负责身份、空间、教室锁和跨模块限制。两者共用 `ResourceController` 和 `ResourceService`，按方法区分职责。例如 `reuse` 和 `reserve` 属于 M1，`updateRoom` 和 `updateSeat` 属于空间维护。两类写操作都要在同一教室锁下复核可用性。
+
 | 需求与验收结果 | 当前实现入口 | 必跑回归 |
 | --- | --- | --- |
 | T01、T02、T10、T14。按时段和插座查询。提交时重新校验院系、整点、开放时间、30 天及单次时长上限。同一用户的有效预约互斥。同座位同一时段的并发请求只能成功一次。 | [Seats.vue](../frontend/src/pages/Seats.vue) 发出查询和预约。[ResourceService](../backend/resource-app/src/main/java/cn/campus/resource/ResourceService.java) 的 `availability`、`reserve` 裁决，`TimeRules` 提供时间规则。 | [资源集成测试](../backend/resource-app/src/test/java/cn/campus/resource/ResourceIntegrationTest.java)、[系统 HTTP 预约与审批竞争](../tests/test_system_http.py) |
 | T06、T07。本人可取消有效预约。签到窗口为开始前 15 分钟至开始后 15 分钟，含起点、排除终点。超时释放座位且只记一次违约。维修覆盖截止时间时记维修取消。 | [Bookings.vue](../frontend/src/pages/Bookings.vue) 展示个人状态。[TimeoutScanner](../backend/resource-app/src/main/java/cn/campus/resource/TimeoutScanner.java) 触发扫描，资源应用事务负责状态、占用和违约。 | [时间规则测试](../backend/resource-app/src/test/java/cn/campus/resource/TimeRulesTest.java)、[浏览器三条主流程](../frontend/e2e/flows.spec.ts) |
 | M1-F01。只复用本人历史预约，重新选时段，经过普通预约的全部校验。 | [ResourceService](../backend/resource-app/src/main/java/cn/campus/resource/ResourceService.java) 的 `reuse` 读取原座位并复用预约规则。[Bookings.vue](../frontend/src/pages/Bookings.vue) 处理确认和失败反馈。 | [真实浏览器复用与越权](../frontend/e2e/m1-live.spec.ts)、[资源集成测试](../backend/resource-app/src/test/java/cn/campus/resource/ResourceIntegrationTest.java) |
-| M1-F02、F03。本人查看通知，管理员按教室和统计时间查看聚合数据。[通知处理](../backend/resource-app/src/main/java/cn/campus/resource/ReservationNotifications.java)统一判定计划和站内事件。两个统计接口共用开放区间、有效预约和维修并集，分别计算预约占用率与签到预约时长占比。站内事件已实现，真实外部送达仍待验收。 | [ResourceController](../backend/resource-app/src/main/java/cn/campus/resource/ResourceController.java) 和 [ReservationStatistics](../backend/resource-app/src/main/java/cn/campus/resource/ReservationStatistics.java) 提供查询。[Statistics.vue](../frontend/src/pages/Statistics.vue) 展示自然日统计。 | [统计计算测试](../backend/resource-app/src/test/java/cn/campus/resource/ReservationStatisticsTest.java)、[M1 浏览器筛选与状态反馈](../frontend/e2e/m1-fixture.spec.ts) |
+| M1-F02、F03。本人查看通知，管理员按教室和统计时间查看聚合数据。[通知处理](../backend/resource-app/src/main/java/cn/campus/resource/ReservationNotifications.java)统一判定计划和站内事件。两个统计接口共用开放区间、有效预约和维修并集，分别计算预约占用率与签到预约时长占比。本次只验收站内提醒，未接入外部推送。 | [ResourceController](../backend/resource-app/src/main/java/cn/campus/resource/ResourceController.java) 和 [ReservationStatistics](../backend/resource-app/src/main/java/cn/campus/resource/ReservationStatistics.java) 提供查询。[Statistics.vue](../frontend/src/pages/Statistics.vue) 展示自然日统计。 | [统计计算测试](../backend/resource-app/src/test/java/cn/campus/resource/ReservationStatisticsTest.java)、[M1 浏览器筛选与状态反馈](../frontend/e2e/m1-fixture.spec.ts) |
 
 #### M2 整教室审批
 
@@ -251,7 +253,7 @@ HTTP 统一使用 `/api/v1` 前缀，首版采用普通 REST 端点：
 
 任务扫描的业务落库延迟目标为一个扫描周期加处理耗时，不能宣称每条记录恰在第 15 分钟的同一瞬间完成写入。重复执行通过预约条件更新和违约唯一约束保证幂等；单条失败记录原因并留待下一次重试，不中断整个批次。
 
-首版不依赖 Redis 延迟队列或消息中间件。提醒、邮件和微信推送后续加入时，应与业务事务解耦，并明确投递失败和重试方式。
+首版不依赖 Redis 延迟队列或消息中间件。M1 在本地事务中记录站内事件。邮件和微信推送不在本次 M1 交付范围内。
 
 ## 八、测试与验收
 

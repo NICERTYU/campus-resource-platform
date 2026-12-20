@@ -69,8 +69,11 @@ PR的verify覆盖文档、后端PostgreSQL/HTTP及前端检查、真实HTTP、�
 - Node 24，按锁文件安装。Prettier 检查、`vitest run`（137 项）、`vue-tsc --noEmit`、`vite build` 通过。Windows 工作区格式检查按本机换行风格执行。
 - 双应用 JAR、Vite、独立 PostgreSQL 账号，按 CI 固定资源应用时钟。运行 `python -B -m unittest discover -s tests -p test_system_http.py -v` 通过 13 项，Playwright 以本地 Chrome 执行 `m1-` 通过 8 项，其中 7 项 fixture、1 项真实预约闭环。网络恢复 6 项和数据库隔离 4 项通过，临时测试入口将 Docker 内的 psql 换为本机 psql，保留原业务断言。未验证容器镜像或部署。
 
+### 本次通知范围
+
+M1-F02-A 仅交付站内提醒。SENT 表示站内事件已处理，不代表本人已读。邮件和微信推送未实现，不列入本次个人待办。课程要求与实测范围的差异见[验收记录](acceptance.md#m1-后续交付验收)。
+
 ## 剩余事项与验收出口
 
-- M1-F02-A 仍需与公共层确认外部推送渠道与收件人授权，验证失败重试、防重和真实收件。当前 SENT 只表示站内处理。
 - M1-QA 的本地回归和受控破坏已完成。远程 CI、生产发布和回滚需另行取得证据。
 - M1-PROCESS 已取得本人本次代码核对确认，尚需非主责成员评审、本人正式评审链接及作者回应。见[评审准备](m1-zzy-peer-review.md)和[AI 协作与工程伦理](m1-zzy-ai-ethics.md)。个人论文和历史冲突复核由本人完成。

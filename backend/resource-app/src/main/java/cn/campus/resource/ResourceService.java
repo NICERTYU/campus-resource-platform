@@ -19,6 +19,7 @@ class ResourceService {
   private final Clock clock;
   private final ClassroomOccupancy occupancy;
   private final ResourceWrites writes;
+  private final ReservationNotifications reminders;
   private final BCryptPasswordEncoder passwords = new BCryptPasswordEncoder();
 
   ResourceService(
@@ -26,12 +27,14 @@ class ResourceService {
       PlatformTransactionManager manager,
       Clock clock,
       ClassroomOccupancy occupancy,
-      ResourceWrites writes) {
+      ResourceWrites writes,
+      ReservationNotifications reminders) {
     this.db = db;
     this.tx = new TransactionTemplate(manager);
     this.clock = clock;
     this.occupancy = occupancy;
     this.writes = writes;
+    this.reminders = reminders;
   }
 
   Instant now() {
@@ -370,8 +373,7 @@ class ResourceService {
                 target.id(),
                 stamp(slot),
                 id);
-          scheduleNotifications(
-              current.id(), id, input.startTime().toInstant(), input.endTime().toInstant());
+          reminders.schedule(id);
           writes.audit(actor.id(), "RESERVATION_CREATED", "reservation", id, requestId);
           return reservation(id);
         });
@@ -398,26 +400,6 @@ class ResourceService {
               null,
               requestId);
         });
-  }
-
-  private void scheduleNotifications(long userId, long reservationId, Instant start, Instant end) {
-    Instant created = now();
-    db.update(
-        "INSERT INTO reservation_notifications(reservation_id,user_id,type,scheduled_at,created_at)"
-            + " VALUES(?,?,?,?,?) ON CONFLICT(reservation_id,type) DO NOTHING",
-        reservationId,
-        userId,
-        "PRE_START_REMINDER",
-        stamp(start.minus(Duration.ofMinutes(15))),
-        stamp(created));
-    db.update(
-        "INSERT INTO reservation_notifications(reservation_id,user_id,type,scheduled_at,created_at)"
-            + " VALUES(?,?,?,?,?) ON CONFLICT(reservation_id,type) DO NOTHING",
-        reservationId,
-        userId,
-        "NO_SHOW_WARNING",
-        stamp(start.plus(Duration.ofMinutes(10))),
-        stamp(created));
   }
 
   Object cancel(User actor, long id, String key, String requestId) {
@@ -534,29 +516,7 @@ class ResourceService {
                 e);
       }
     }
-    remind("STARTING_SOON");
-    remind("CHECK_IN_REMINDER");
-  }
-
-  private void remind(String type) {
-    // A single INSERT/SELECT records only a currently pending reservation in its live window.
-    Instant instant = now();
-    Instant earliest =
-        type.equals("STARTING_SOON") ? instant : instant.minus(Duration.ofMinutes(15));
-    Instant latest =
-        type.equals("STARTING_SOON")
-            ? instant.plus(Duration.ofMinutes(15))
-            : instant.minus(Duration.ofMinutes(10));
-    db.update(
-        "INSERT INTO reservation_notifications(reservation_id,user_id,type,created_at)"
-            + " SELECT id,user_id,?,? FROM reservations WHERE status='PENDING'"
-            + " AND start_time>=? AND start_time<=? AND check_in_deadline>?"
-            + " ON CONFLICT(reservation_id,type) DO NOTHING",
-        type,
-        stamp(instant),
-        stamp(earliest),
-        stamp(latest),
-        stamp(instant));
+    reminders.processDue();
   }
 
   List<Map<String, Object>> notifications(User actor, int page, int pageSize) {
@@ -628,29 +588,15 @@ class ResourceService {
         maintenance ? "MAINTENANCE" : "NO_SHOW",
         reservation.id());
     db.update("DELETE FROM seat_slots WHERE reservation_id=?", reservation.id());
-    if (!maintenance)
+    if (!maintenance) {
       db.update(
           "INSERT INTO violations(user_id,reservation_id,reason,created_at) SELECT"
               + " user_id,id,'NO_SHOW',? FROM reservations WHERE id=? ON"
               + " CONFLICT(reservation_id,reason) DO NOTHING",
           stamp(now()),
           reservation.id());
-    if (!maintenance)
-      db.update(
-          "INSERT INTO reservation_notifications(reservation_id,user_id,type,created_at)"
-              + " SELECT id,user_id,'NO_SHOW_CANCELLED',? FROM reservations WHERE id=?"
-              + " ON CONFLICT(reservation_id,type) DO NOTHING",
-          stamp(now()),
-          reservation.id());
-    if (!maintenance)
-      db.update(
-          "INSERT INTO"
-              + " reservation_notifications(reservation_id,user_id,type,scheduled_at,created_at)"
-              + " SELECT id,user_id,'CANCELLED_NOTICE',?,? FROM reservations WHERE id=? ON"
-              + " CONFLICT(reservation_id,type) DO NOTHING",
-          stamp(now()),
-          stamp(now()),
-          reservation.id());
+      reminders.noShow(reservation.id());
+    }
     writes.audit(
         null,
         maintenance ? "RESERVATION_MAINTENANCE_CANCELLED" : "RESERVATION_NO_SHOW",
@@ -701,96 +647,6 @@ class ResourceService {
         actor.id(),
         pageSize,
         pageOffset);
-  }
-
-  void processNotifications() {
-    tx.executeWithoutResult(
-        status -> {
-          Instant current = now();
-          db.update(
-              "INSERT INTO"
-                  + " reservation_notifications(reservation_id,user_id,type,scheduled_at,created_at)"
-                  + " SELECT id,user_id,'PRE_START_REMINDER',start_time-interval '15 minutes',?"
-                  + " FROM reservations WHERE status='PENDING' ON CONFLICT(reservation_id,type) DO"
-                  + " NOTHING",
-              stamp(current));
-          db.update(
-              "INSERT INTO"
-                  + " reservation_notifications(reservation_id,user_id,type,scheduled_at,created_at)"
-                  + " SELECT id,user_id,'NO_SHOW_WARNING',start_time+interval '10 minutes',? FROM"
-                  + " reservations WHERE status='PENDING' ON CONFLICT(reservation_id,type) DO"
-                  + " NOTHING",
-              stamp(current));
-          db.update(
-              "UPDATE reservation_notifications n SET status='SENT',delivered_at=? FROM"
-                  + " reservations r WHERE n.reservation_id=r.id AND n.status='PENDING' AND"
-                  + " n.scheduled_at<=? AND ((n.type='PRE_START_REMINDER' AND r.status='PENDING')"
-                  + " OR (n.type='NO_SHOW_WARNING' AND r.status='PENDING') OR"
-                  + " n.type='CANCELLED_NOTICE')",
-              stamp(current),
-              stamp(current));
-          db.update(
-              "UPDATE reservation_notifications n SET status='SKIPPED' FROM reservations r WHERE"
-                  + " n.reservation_id=r.id AND n.status='PENDING' AND n.scheduled_at<=? AND n.type"
-                  + " IN('PRE_START_REMINDER','NO_SHOW_WARNING') AND r.status<>'PENDING'",
-              stamp(current));
-        });
-  }
-
-  List<Map<String, Object>> statistics(
-      User actor, Long classroomId, OffsetDateTime from, OffsetDateTime to) {
-    require(actor, "ADMIN");
-    TimeRules.interval(from, to);
-    if (!from.toInstant().isBefore(to.toInstant())) throw ApiError.bad("统计时间范围不正确");
-    return db.query(
-        "SELECT c.id,c.name,count(DISTINCT s.id)::int seat_count, COALESCE(sum(CASE WHEN r.status"
-            + " IN('PENDING','CHECKED_IN','COMPLETED') THEN EXTRACT(EPOCH FROM"
-            + " (LEAST(r.end_time,?::timestamptz)-GREATEST(r.start_time,?::timestamptz)))/3600 ELSE"
-            + " 0 END),0) reserved_hours, COALESCE(sum(CASE WHEN r.status"
-            + " IN('CHECKED_IN','COMPLETED') THEN EXTRACT(EPOCH FROM"
-            + " (LEAST(r.end_time,?::timestamptz)-GREATEST(r.start_time,?::timestamptz)))/3600 ELSE"
-            + " 0 END),0) used_hours, count(*) FILTER (WHERE r.status='CANCELLED')::int"
-            + " cancelled_count, count(*) FILTER (WHERE r.status='NO_SHOW')::int no_show_count,"
-            + " COALESCE((SELECT sum(EXTRACT(EPOCH FROM"
-            + " (LEAST(COALESCE(x.end_time,?::timestamptz),?::timestamptz)-GREATEST(x.start_time,?::timestamptz)))/3600)"
-            + " FROM restrictions x WHERE x.classroom_id=c.id AND x.source_type='M3' AND x.active"
-            + " AND x.start_time<?::timestamptz AND (x.end_time IS NULL OR"
-            + " x.end_time>?::timestamptz)),0) maintenance_hours FROM classrooms c LEFT JOIN seats"
-            + " s ON s.classroom_id=c.id LEFT JOIN reservations r ON r.seat_id=s.id AND"
-            + " r.start_time<?::timestamptz AND r.end_time>?::timestamptz WHERE (?::bigint IS NULL"
-            + " OR c.id=?) GROUP BY c.id,c.name ORDER BY c.id",
-        (rs, n) -> {
-          int seats = rs.getInt("seat_count");
-          double hours = Duration.between(from.toInstant(), to.toInstant()).toSeconds() / 3600d;
-          double capacity = seats * hours;
-          double used = rs.getDouble("used_hours");
-          Map<String, Object> row = new LinkedHashMap<>();
-          row.put("classroomId", rs.getLong("id"));
-          row.put("classroomName", rs.getString("name"));
-          row.put("seatCount", seats);
-          row.put("reservedHours", rs.getDouble("reserved_hours"));
-          row.put("usedHours", used);
-          row.put("utilizationRate", capacity == 0 ? 0d : used / capacity);
-          row.put("cancelledCount", rs.getInt("cancelled_count"));
-          row.put("noShowCount", rs.getInt("no_show_count"));
-          row.put("maintenanceHours", rs.getDouble("maintenance_hours"));
-          row.put("from", from);
-          row.put("to", to);
-          return row;
-        },
-        stamp(to),
-        stamp(from),
-        stamp(to),
-        stamp(from),
-        stamp(to),
-        stamp(to),
-        stamp(from),
-        stamp(to),
-        stamp(from),
-        stamp(to),
-        stamp(from),
-        classroomId,
-        classroomId);
   }
 
   Map<String, Integer> settings(User actor) {

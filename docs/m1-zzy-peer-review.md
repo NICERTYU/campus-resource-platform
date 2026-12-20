@@ -10,10 +10,10 @@ PR #4已合并，复核时应明确这是合并后复核，不伪造合并前审
 
 ## 本人需要阅读的文件
 
-- [WorkflowService.java](../backend/workflow-app/src/main/java/cn/campus/workflow/WorkflowService.java)：验收、返修、改派与状态检查。
+- [RepairOrderService.java](../backend/workflow-app/src/main/java/cn/campus/workflow/RepairOrderService.java)：验收、返修、改派与状态检查。
 - [WorkflowRepository.java](../backend/workflow-app/src/main/java/cn/campus/workflow/WorkflowRepository.java)：工单更新及历史持久化。
 - [OutboxProcessor.java](../backend/workflow-app/src/main/java/cn/campus/workflow/OutboxProcessor.java) 与 [ResourceClient.java](../backend/workflow-app/src/main/java/cn/campus/workflow/ResourceClient.java)：资源限制的调用和失败重试。
-- [ResourceService.java](../backend/resource-app/src/main/java/cn/campus/resource/ResourceService.java)：按sourceType/sourceId/version建立与解除限制。
+- [ResourceRestrictions.java](../backend/resource-app/src/main/java/cn/campus/resource/ResourceRestrictions.java)：按sourceType/sourceId/version建立与解除限制。
 - [WorkflowIntegrationTest.java](../backend/workflow-app/src/test/java/cn/campus/workflow/WorkflowIntegrationTest.java)、[真实HTTP测试](../tests/test_system_http.py)、[网络恢复测试](../tests/test_network_recovery.py)：对照现有断言判断是否覆盖所选场景。
 
 ## 复核场景与预期
@@ -52,3 +52,8 @@ PR #4已合并，复核时应明确这是合并后复核，不伪造合并前审
 | 本人复核结果 | 待完成 |
 
 此模板不会自动完成小组任务书要求的有效评审。若选择其他对象，应按真实工作替换，而不是保留不适用的内容。
+
+
+## 2026-12-20 补充评审线索
+
+[PR #7](https://github.com/NICERTYU/campus-resource-platform/pull/7) 合并后的两套提醒曾有不同的截止条件。可在隔离测试环境以 10:00 预约为例，关闭扫描，10:12 再启动。原来的计划接口会把开始前提醒和未签到提醒一起标为 SENT，站内列表却只有未签到提醒。建议评审时核对两种响应、重启后的处理时间和重复扫描的事件数量。回归用例为 `restartSkipsExpiredPlanAndPublishesOnlyLiveReminder`。这条线索来自代码核对与本地验证，尚未作为本人评论发布。

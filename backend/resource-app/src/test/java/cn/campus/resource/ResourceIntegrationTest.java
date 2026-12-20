@@ -101,6 +101,11 @@ class ResourceIntegrationTest {
     return service.byUsername(username);
   }
 
+  org.springframework.security.core.Authentication auth(String username) {
+    return new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
+        username, null);
+  }
+
   OffsetDateTime from() {
     return OffsetDateTime.parse("2026-10-12T10:00:00+08:00");
   }
@@ -283,8 +288,7 @@ class ResourceIntegrationTest {
     var item = (Reservation) service.reserve(user("student"), booking(1), null, "merged-notify");
     TIME.set(from().minusMinutes(15).toInstant());
     service.sweep();
-    service.processNotifications();
-    service.processNotifications();
+    service.sweep();
     var student = login("student");
     var local = send(student, "GET", "/api/v1/reservations/notifications", null, null);
     assertEquals(200, local.statusCode(), local.body());
@@ -446,8 +450,8 @@ class ResourceIntegrationTest {
   void notificationProcessingIsIdempotentAndStatisticsAreAdminOnly() {
     Reservation item = (Reservation) service.reserve(user("student"), booking(1), null, "notify");
     TIME.set(from().minusMinutes(15).toInstant());
-    service.processNotifications();
-    service.processNotifications();
+    service.sweep();
+    service.sweep();
     assertEquals(
         1,
         db.queryForObject(
@@ -462,12 +466,13 @@ class ResourceIntegrationTest {
                 + " type='PRE_START_REMINDER'",
             String.class,
             item.id()));
-    var statistics = service.statistics(user("admin"), null, from(), from().plusDays(1));
+    var stats = app.getBean(ReservationStatistics.class);
+    var statistics = stats.seats(auth("admin"), null, from(), from().plusDays(1));
     assertEquals(3, statistics.size());
-    assertEquals(24, ((Number) statistics.getFirst().get("seatCount")).intValue());
+    assertEquals(24, statistics.getFirst().seatCount());
     assertThrows(
         ApiError.class,
-        () -> service.statistics(user("student"), null, from(), from().plusDays(1)));
+        () -> stats.seats(auth("student"), null, from(), from().plusDays(1)));
   }
 
   @Test
@@ -1222,6 +1227,70 @@ class ResourceIntegrationTest {
   }
 
   @Test
+  void reuseRejectsOverlappingBookingsButAcceptsAdjacentOnes() {
+    var student = user("student");
+    var old = (Reservation) service.reserve(student, booking(1), null, "source");
+    service.cancel(student, old.id(), null, "cancel");
+    var slot = new ReuseRequest(from(), from().plusHours(1));
+    service.reserve(student, booking(2), null, "another-seat");
+    assertEquals(
+        409, assertThrows(ApiError.class, () -> service.reuse(student, old.id(), slot, null, "overlap")).status);
+    var adjacent = new ReuseRequest(slot.endTime(), slot.endTime().plusHours(1));
+    var result = (Reservation) service.reuse(student, old.id(), adjacent, null, "adjacent");
+    assertEquals(1, result.seatId());
+    assertEquals(2, db.queryForObject("SELECT count(*) FROM seat_slots", Integer.class));
+  }
+
+  private Notification plan(String type) {
+    return service.scheduledNotifications(user("student"), 1, 50).stream()
+        .filter(n -> type.equals(n.type())).findFirst().orElseThrow();
+  }
+
+  @Test
+  void restartSkipsExpiredPlanAndPublishesOnlyLiveReminder() {
+    var item = (Reservation) service.reserve(user("student"), booking(1), null, "restart");
+    db.update("DELETE FROM reservation_notifications WHERE type='NO_SHOW_WARNING'");
+    app.close();
+    TIME.set(from().plusMinutes(12).toInstant());
+    restart();
+    assertEquals("SKIPPED", plan("PRE_START_REMINDER").status());
+    assertNull(plan("PRE_START_REMINDER").deliveredAt());
+    var warning = plan("NO_SHOW_WARNING");
+    assertEquals("SENT", warning.status());
+    assertEquals(TIME.get(), warning.deliveredAt().toInstant());
+    TIME.set(from().plusMinutes(14).toInstant());
+    service.sweep();
+    assertEquals(warning, plan("NO_SHOW_WARNING"));
+    var inbox = service.notifications(user("student"), 1, 50);
+    assertEquals(1, inbox.size());
+    assertEquals("CHECK_IN_REMINDER", inbox.getFirst().get("type"));
+    TIME.set(from().plusMinutes(15).toInstant());
+    service.sweep();
+    service.sweep();
+    assertEquals("NO_SHOW", service.reservation(item.id()).status());
+    assertEquals("SENT", plan("CANCELLED_NOTICE").status());
+    assertEquals(2, service.notifications(user("student"), 1, 50).size());
+    assertEquals(1, service.violations(user("student")).size());
+  }
+
+  @Test
+  void startAndDeadlineAreExclusiveForLateScans() {
+    service.reserve(user("student"), booking(1), null, "boundary");
+    TIME.set(from().toInstant());
+    service.sweep();
+    assertEquals("SKIPPED", plan("PRE_START_REMINDER").status());
+    assertEquals("PENDING", plan("NO_SHOW_WARNING").status());
+    assertTrue(service.notifications(user("student"), 1, 50).isEmpty());
+    TIME.set(from().plusMinutes(15).toInstant());
+    service.sweep();
+    assertEquals("SKIPPED", plan("NO_SHOW_WARNING").status());
+    assertNull(plan("NO_SHOW_WARNING").deliveredAt());
+    var inbox = service.notifications(user("student"), 1, 50);
+    assertEquals(1, inbox.size());
+    assertEquals("NO_SHOW_CANCELLED", inbox.getFirst().get("type"));
+  }
+
+  @Test
   void remindersArePersistentScopedAndUniqueAtActualScanBoundaries() {
     service.reserve(user("student"), booking(1), null, "m1-remind");
     TIME.set(from().minusMinutes(15).minusSeconds(1).toInstant());
@@ -1306,6 +1375,15 @@ class ResourceIntegrationTest {
     assertEquals(336.0, row.capacitySeatHours(), 0.0001);
     assertEquals(36.0, row.maintenanceSeatHours(), 0.0001);
     assertEquals(1.0 / 336, row.utilization(), 0.0001);
+    var filtered = stats.seats(auth, 1L, from().plusMinutes(30), from().plusHours(14));
+    assertEquals(1, filtered.size());
+    var seat = filtered.getFirst();
+    assertEquals(1, seat.cancelledCount());
+    assertEquals(1, seat.noShowCount());
+    assertEquals(0.5, seat.usedHours(), 0.0001);
+    assertEquals(0.5, seat.reservedHours(), 0.0001);
+    assertEquals(0.5 / (24 * 11.5), seat.utilizationRate(), 0.000001);
+    assertEquals(1.5, seat.maintenanceHours(), 0.0001);
     db.update("UPDATE seats SET enabled=false WHERE classroom_id=1");
     assertNull(
         stats
@@ -1313,6 +1391,48 @@ class ResourceIntegrationTest {
             .rows()
             .getFirst()
             .utilization());
+  }
+
+  @Test
+  void seatReportClipsCapacityAndExcludesExpiredPendingWithoutWaitingForScanner() {
+    var stats = app.getBean(ReservationStatistics.class);
+    var start = from().minusHours(3);
+    var end = from().plusMinutes(30);
+    db.update("UPDATE seats SET enabled=false WHERE classroom_id=1 AND id>2");
+    var first = (Reservation) service.reserve(user("student"), booking(1), null, "checked");
+    service.checkIn(user("student"), first.id(), "246810", null, "in");
+    service.reserve(user("student2"), booking(2), null, "pending");
+    var row = stats.seats(auth("admin"), 1L, start, end).getFirst();
+    assertEquals(2, row.seatCount());
+    assertEquals(1, row.reservedHours());
+    assertEquals(0.5, row.usedHours());
+    assertEquals(0.1, row.utilizationRate(), 0.000001);
+    TIME.set(from().plusMinutes(15).toInstant());
+    assertEquals(0.5, stats.seats(auth("admin"), 1L, start, end).getFirst().reservedHours());
+    db.update("UPDATE classrooms SET enabled=false WHERE id=1");
+    var closed = stats.seats(auth("admin"), 1L, start, end).getFirst();
+    assertEquals(0, closed.seatCount());
+    assertEquals(0, closed.usedHours());
+    assertEquals(0, closed.utilizationRate());
+  }
+
+  @Test
+  void seatStatisticsRequireAdminAndFilterByRoomOverHttp() throws Exception {
+    String path = "/api/v1/admin/seat-statistics?from=2026-10-12T00:00:00Z&to=2026-10-13T00:00:00Z&classroomId=1";
+    assertEquals(401, send(HttpClient.newHttpClient(), "GET", path, null, null).statusCode());
+    var denied = send(login("student"), "GET", path, null, null);
+    assertEquals(403, denied.statusCode());
+    assertFalse(json.readTree(denied.body()).get("requestId").asText().isBlank());
+    var admin = login("admin");
+    var response = send(admin, "GET", path, null, null);
+    assertEquals(200, response.statusCode(), response.body());
+    var rows = json.readTree(response.body());
+    assertEquals(1, rows.size());
+    assertEquals(1, rows.get(0).get("classroomId").asLong());
+    assertEquals(24, rows.get(0).get("seatCount").asInt());
+    assertFalse(response.body().contains("userId"));
+    for (String date : List.of("2026-10-12", "2026-11-13"))
+      assertEquals(400, send(admin, "GET", path.replace("2026-10-13", date), null, null).statusCode());
   }
 
   @Test

@@ -11,7 +11,8 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
 @RestController
-@RequestMapping("/api/v1/admin/reservation-statistics")
+@RequestMapping("/api/v1/admin")
+@Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
 class ReservationStatistics {
   private final ResourceService service;
   private final JdbcTemplate db;
@@ -37,8 +38,36 @@ class ReservationStatistics {
 
   record Report(LocalDate startDate, LocalDate endDate, List<Row> rows) {}
 
-  @GetMapping
-  @Transactional(readOnly = true, isolation = Isolation.REPEATABLE_READ)
+  record SeatRow(
+      long classroomId, String classroomName, long seatCount, double reservedHours,
+      double usedHours, double utilizationRate, long cancelledCount, long noShowCount,
+      double maintenanceHours, OffsetDateTime from, OffsetDateTime to) {}
+
+  private record Metrics(Row row, long seats, double usedHours, double maintenanceHours) {
+    SeatRow byTime(OffsetDateTime from, OffsetDateTime to) {
+      return new SeatRow(
+          row.classroomId(), row.classroomName(), seats, row.bookedSeatHours(), usedHours,
+          row.capacitySeatHours() == 0 ? 0 : usedHours / row.capacitySeatHours(),
+          row.cancelledCount(), row.noShowCount(), maintenanceHours, from, to);
+    }
+  }
+
+  @GetMapping("/seat-statistics")
+  public List<SeatRow> seats(
+      Authentication auth,
+      @RequestParam(required = false) Long classroomId,
+      @RequestParam OffsetDateTime from,
+      @RequestParam OffsetDateTime to) {
+    service.require(service.byUsername(auth.getName()), "ADMIN");
+    TimeRules.interval(from, to);
+    if (Duration.between(from, to).compareTo(Duration.ofDays(31)) > 0)
+      throw ApiError.bad("统计时间范围不能超过31天");
+    return calculate(classroomId, from.toInstant(), to.toInstant(), false).stream()
+        .map(m -> m.byTime(from, to))
+        .toList();
+  }
+
+  @GetMapping("/reservation-statistics")
   public Report report(
       Authentication auth,
       @RequestParam LocalDate startDate,
@@ -53,6 +82,13 @@ class ReservationStatistics {
     if (classroomId != null) service.room(classroomId);
     Instant from = startDate.atStartOfDay(TimeRules.CAMPUS).toInstant();
     Instant to = endDate.plusDays(1).atStartOfDay(TimeRules.CAMPUS).toInstant();
+    var rows = calculate(classroomId, from, to, true).stream().map(Metrics::row).toList();
+    return new Report(startDate, endDate, rows);
+  }
+
+  private List<Metrics> calculate(Long classroomId, Instant from, Instant to, boolean countByStart) {
+    LocalDate startDate = from.atZone(TimeRules.CAMPUS).toLocalDate();
+    LocalDate endDate = to.minusNanos(1).atZone(TimeRules.CAMPUS).toLocalDate();
     Instant now = service.now();
     var rooms =
         db.queryForList(
@@ -60,7 +96,7 @@ class ReservationStatistics {
                 + " capacity FROM classrooms c WHERE (?::bigint IS NULL OR c.id=?) ORDER BY c.id",
             classroomId,
             classroomId);
-    var rows = new ArrayList<Row>();
+    var rows = new ArrayList<Metrics>();
     for (var room : rooms) {
       long id = ((Number) room.get("id")).longValue();
       long capacity =
@@ -70,28 +106,37 @@ class ReservationStatistics {
       LocalTime open = ((java.sql.Time) room.get("open_time")).toLocalTime();
       LocalTime close = ((java.sql.Time) room.get("close_time")).toLocalTime();
       List<Span> openings = new ArrayList<>();
-      for (LocalDate day = startDate; !day.isAfter(endDate); day = day.plusDays(1))
-        openings.add(
-            new Span(
-                day.atTime(open).atZone(TimeRules.CAMPUS).toInstant(),
-                day.atTime(close).atZone(TimeRules.CAMPUS).toInstant()));
+      for (LocalDate day = startDate; !day.isAfter(endDate); day = day.plusDays(1)) {
+        Instant start = day.atTime(open).atZone(TimeRules.CAMPUS).toInstant();
+        Instant end = day.atTime(close).atZone(TimeRules.CAMPUS).toInstant();
+        if (start.isBefore(from)) start = from;
+        if (end.isAfter(to)) end = to;
+        if (start.isBefore(end)) openings.add(new Span(start, end));
+      }
       var counts =
           db.queryForMap(
               "SELECT count(*) total,count(*) FILTER(WHERE r.status='CANCELLED') cancelled,"
                   + " count(*) FILTER(WHERE r.status='NO_SHOW') no_show,"
                   + " count(*) FILTER(WHERE r.cancel_reason='MAINTENANCE') maintenance"
                   + " FROM reservations r JOIN seats s ON s.id=r.seat_id"
-                  + " WHERE s.classroom_id=? AND r.start_time>=? AND r.start_time<?",
+                  + " WHERE s.classroom_id=? AND "
+                  + (countByStart ? "r.start_time>=?" : "r.end_time>?")
+                  + " AND r.start_time<?",
               id,
               Timestamp.from(from),
               Timestamp.from(to));
-      var booked =
-          db.query(
-              "SELECT r.start_time,r.end_time FROM reservations r JOIN seats s ON s.id=r.seat_id"
+      var booked = new ArrayList<Span>();
+      var used = new ArrayList<Span>();
+      db.query(
+              "SELECT r.start_time,r.end_time,r.status FROM reservations r JOIN seats s ON s.id=r.seat_id"
                   + " WHERE s.classroom_id=? AND s.enabled AND r.start_time<? AND r.end_time>?"
                   + " AND (r.status IN('CHECKED_IN','COMPLETED') OR (r.status='PENDING'"
                   + " AND r.check_in_deadline>?))",
-              (rs, n) -> new Span(rs.getTimestamp(1).toInstant(), rs.getTimestamp(2).toInstant()),
+              rs -> {
+                Span slot = new Span(rs.getTimestamp(1).toInstant(), rs.getTimestamp(2).toInstant());
+                booked.add(slot);
+                if (!"PENDING".equals(rs.getString(3))) used.add(slot);
+              },
               id,
               Timestamp.from(to),
               Timestamp.from(from),
@@ -108,11 +153,11 @@ class ReservationStatistics {
               Timestamp.from(to),
               Timestamp.from(now),
               Timestamp.from(from));
-      double capacityHours = hours(openings, openings) * capacity;
+      double capacityHours = hours(openings, List.of(new Span(from, to))) * capacity;
+      double usedHours = capacity == 0 ? 0 : hours(used, openings);
       double bookedHours = capacity == 0 ? 0 : hours(booked, openings);
-      double maintenanceHours = hours(merge(maintenance), openings) * capacity;
-      rows.add(
-          new Row(
+      double maintenanceHours = hours(merge(maintenance), openings);
+      var row = new Row(
               id,
               room.get("name").toString(),
               number(counts, "total"),
@@ -121,10 +166,11 @@ class ReservationStatistics {
               number(counts, "maintenance"),
               bookedHours,
               capacityHours,
-              maintenanceHours,
-              capacityHours == 0 ? null : bookedHours / capacityHours));
+              maintenanceHours * capacity,
+              capacityHours == 0 ? null : bookedHours / capacityHours);
+      rows.add(new Metrics(row, capacity, usedHours, maintenanceHours));
     }
-    return new Report(startDate, endDate, rows);
+    return rows;
   }
 
   private static long number(Map<String, Object> values, String name) {

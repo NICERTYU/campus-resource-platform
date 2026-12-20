@@ -329,7 +329,11 @@ onUnmounted(() => {
         >
         <el-table-column label="处理时间"
           ><template #default="{ row }">{{
-            row.deliveredAt ? dateTime(row.deliveredAt) : '待处理'
+            row.status === 'SKIPPED'
+              ? '已跳过'
+              : row.deliveredAt
+                ? dateTime(row.deliveredAt)
+                : '待处理'
           }}</template></el-table-column
         >
       </el-table>

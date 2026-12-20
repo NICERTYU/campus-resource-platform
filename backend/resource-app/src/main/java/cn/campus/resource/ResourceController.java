@@ -188,13 +188,4 @@ class ResourceController {
       @RequestParam(defaultValue = "50") int pageSize) {
     return service.logs(actor(auth), page, pageSize);
   }
-
-  @GetMapping("/admin/seat-statistics")
-  Object statistics(
-      Authentication auth,
-      @RequestParam(required = false) Long classroomId,
-      @RequestParam OffsetDateTime from,
-      @RequestParam OffsetDateTime to) {
-    return service.statistics(actor(auth), classroomId, from, to);
-  }
 }

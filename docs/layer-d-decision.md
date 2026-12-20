@@ -47,7 +47,7 @@
 | 故障现象 | 首责定界方 | 排查证据链 | 协作方 |
 | --- | --- | --- | --- |
 | 登录失效、CSRF 拒绝、账号权限/院系错误 | 公共层 D（郭威） | `resource.audit_logs`、`Sessions`、`/internal/v1/identity` 响应与 `requestId` | 触发调用的业务组 |
-| M1 并发重复预约、签到窗口、违约或统计口径 | M1 组（张子杨、程一帆） | `resource.reservations`、`seat_slots`、`violations`、`ReservationStatistics` | 涉及教室锁/限制冲突时协同 D |
+| M1 并发重复预约、签到窗口、违约或统计口径 | M1 组（张子杨、程一帆） | `resource.reservations`、`seat_slots`、`violations`、[ReservationNotifications](../backend/resource-app/src/main/java/cn/campus/resource/ReservationNotifications.java)、[ReservationStatistics](../backend/resource-app/src/main/java/cn/campus/resource/ReservationStatistics.java) | 涉及教室锁/限制冲突时协同 D |
 | M2 审批流转、节点白名单、revision 冲突、期限计算 | M2 组（乔梦涵、杨臻） | `workflow.classroom_applications`、`application_history`、`ApprovalPolicy` | 涉及占用写回时协同 D |
 | M3 工单状态、返修/改派、超时升级、评价权限 | M3 业务（宋诺金） | `workflow.repair_orders`、`repair_history`、`repair_escalations`、`repair_reviews` | 涉及维修下架/恢复时协同 D |
 | 申请或工单滞留 `PROCESSING`、远端超时/丢响应、限制未释放或误释放 | 公共层 D（郭威）牵头，调用方共同复核 | 三段核对：业务表 `pending_action`/`last_error` → `workflow.outbox` 版本与状态 → `resource.restrictions` 版本与 `active`/`released_at` | M2 或 M3 负责人 |

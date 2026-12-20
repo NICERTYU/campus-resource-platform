@@ -186,11 +186,21 @@ describe('M1 bookings page', () => {
         status: 'SENT',
         deliveredAt: record.startTime,
       },
+      {
+        id: 3,
+        reservationId: 41,
+        type: 'NO_SHOW_WARNING',
+        scheduledAt: record.startTime,
+        status: 'SKIPPED',
+        deliveredAt: null,
+      },
     ])
     await tab('通知事件')
     expect(request).toHaveBeenLastCalledWith('/notifications/mine?page=1&pageSize=50')
     expect(wrapper.text()).toContain('开始前提醒')
     expect(wrapper.text()).toContain('SENT')
+    expect(wrapper.text()).toContain('已跳过')
+    expect(wrapper.text()).not.toContain('待处理')
     expect(wrapper.findAll('[data-testid="reservation-notification"]')).toHaveLength(0)
     vi.mocked(request).mockRejectedValue(
       new ApiError(503, 'UNAVAILABLE', '事件加载失败', 'events-503'),

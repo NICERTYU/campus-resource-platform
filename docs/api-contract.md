@@ -13,10 +13,10 @@
 - `POST /reservations` `{seatId,startTime,endTime}`；`GET /reservations/mine`；`POST /reservations/{id}/cancel`；`POST /reservations/{id}/check-in` `{code}`。
 - `POST /reservations/{id}/reuse` `{startTime,endTime}` → 使用本人历史预约的座位发起一条新的预约；服务端重新校验时间、权限、开放时间、冲突和维修/审批限制，不复制原预约状态。
 - 预约：`{id,seatId,seatLabel,classroomId,classroomName,startTime,endTime,status,checkInDeadline,checkedInAt,cancelReason}`，状态 `PENDING,CHECKED_IN,CANCELLED,NO_SHOW,COMPLETED`。
-- `GET /notifications/mine?page=1&pageSize=50` → 本人计划通知数组 `[{id,reservationId,type,scheduledAt,status,deliveredAt}]`；通知类型为 `PRE_START_REMINDER`、`NO_SHOW_WARNING`、`CANCELLED_NOTICE`，status为PENDING/SENT/SKIPPED。同一预约和类型只产生一条事件，扫描重复执行安全。SENT表示已处理为站内可查询事件，不表示短信、邮件或微信送达。该接口与下文 `/reservations/notifications` 分别按事件类型过滤，互不混入另一种响应格式。
+- `GET /notifications/mine?page=1&pageSize=50` → 本人计划通知数组 `[{id,reservationId,type,scheduledAt,status,deliveredAt}]`；通知类型为 `PRE_START_REMINDER`、`NO_SHOW_WARNING`、`CANCELLED_NOTICE`，status为PENDING/SENT/SKIPPED。同一预约和类型只产生一条事件，启动补扫和重复扫描遵守同一规则。仅待签到预约在 [开始前15分钟, 开始) 和 [开始后10分钟, 签到截止) 生成对应站内提醒，错过窗口或已签到、取消的计划记为 SKIPPED，deliveredAt 为空。例如 10:00 的预约在 10:12 首次扫描，开始前提醒跳过，只产生未签到提醒。到 10:15 实际转为 NO_SHOW 时记录一次取消通知，维修免责不产生违约通知。SENT表示已处理为站内可查询事件，不表示短信、邮件或微信送达。该接口与下文 `/reservations/notifications` 分别按事件类型过滤，互不混入另一种响应格式。
 - `GET /violations/mine` → 数组；管理端 `GET /admin/users`，`GET /admin/check-in-codes`，`GET /admin/audit-logs`，`GET/PUT /admin/settings`（`{maxReservationHours}`），`POST /admin/classrooms`，`PUT /admin/classrooms/{id}`，`POST /admin/classrooms/{id}/seats`，`PUT /admin/seats/{id}`。
 - 签到码由管理员每天为每教室设置，`PUT /admin/check-in-codes/{classroomId}` `{code}`，存储摘要，查询只返回已设置的教室及日期。演示初始化设置当天码 `246810`。
-- `GET /admin/seat-statistics?from=&to=&classroomId=` → 按教室返回 `seatCount,reservedHours,usedHours,utilizationRate,cancelledCount,noShowCount,maintenanceHours`；仅ADMIN可访问，统计范围使用带偏移的 ISO 8601 时间。
+- `GET /admin/seat-statistics?from=&to=&classroomId=` → 按教室返回 `seatCount,reservedHours,usedHours,utilizationRate,cancelledCount,noShowCount,maintenanceHours`；仅ADMIN可访问，统计范围为带偏移的 ISO 8601 半开区间 [from,to)，最长31天。例如 from=2026-10-12T09:30:00+08:00、to=2026-10-12T11:00:00+08:00（URL 中 + 编码为 %2B）。取消与未签到按相交记录计数。按当前启用教室、座位和上海开放时间计算容量；reservedHours 计未过签到截止的待签到及已签到、已完成预约，usedHours 只计后两类的预约时长，均裁剪至查询与开放区间。utilizationRate 为 usedHours 除以开放座位小时，零容量返回 0，不能据此推断个人实际在场时长。maintenanceHours 为开放时间内截至当前的 M3 教室维修小时（含已解除，重叠取并集，不乘座位数）。
 
 ### 管理员账号管理
 

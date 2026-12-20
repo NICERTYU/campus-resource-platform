@@ -138,11 +138,13 @@ describe('M1 bookings page', () => {
         type: 'NO_SHOW_CANCELLED',
         createdAt: record.startTime,
         notificationStatus: 'AVAILABLE',
+        emailStatus: 'ACCEPTED',
       },
     ])
     await tab('站内提醒')
     expect(request).toHaveBeenLastCalledWith('/reservations/notifications?page=1&pageSize=50')
     expect(wrapper.text()).toContain('未签到，预约已取消')
+    expect(wrapper.text()).toContain('邮件服务器已接收')
     expect(wrapper.text()).toContain('不代表短信、邮件或微信已送达')
     vi.mocked(request).mockRejectedValue(
       new ApiError(503, 'UNAVAILABLE', '通知加载失败', 'm1-notify'),
@@ -150,6 +152,53 @@ describe('M1 bookings page', () => {
     await click('刷新记录')
     expect(wrapper.text()).toContain('通知加载失败（请求编号 m1-notify）')
     expect(wrapper.findAll('[data-testid="reservation-notification"]')).toHaveLength(0)
+  })
+  it('verifies the student mailbox and lets the owner unsubscribe', async () => {
+    await render()
+    vi.mocked(request).mockResolvedValueOnce([])
+    await tab('站内提醒')
+    vi.mocked(request).mockResolvedValueOnce({ available: true, enabled: false })
+    await click('设置邮件提醒')
+    expect(request).toHaveBeenLastCalledWith('/reservations/email')
+    await wrapper.get('input[aria-label="接收提醒的邮箱"]').setValue('student@example.test')
+    vi.mocked(request).mockResolvedValueOnce(undefined)
+    await click('发送验证码')
+    expect(request).toHaveBeenLastCalledWith('/reservations/email/code', {
+      method: 'POST',
+      body: JSON.stringify({ email: 'student@example.test' }),
+    })
+    expect(wrapper.text()).toContain('10 分钟内有效')
+    await wrapper.get('input[aria-label="邮箱验证码"]').setValue('012345')
+    vi.mocked(request).mockRejectedValueOnce(
+      new ApiError(400, 'INVALID_INPUT', '验证码错误', 'mail-400'),
+    )
+    await click('验证并开启')
+    expect(wrapper.text()).toContain('验证码错误（请求编号 mail-400）')
+    vi.mocked(request).mockResolvedValueOnce({
+      available: true,
+      enabled: true,
+      maskedAddress: 's***@example.test',
+    })
+    await click('验证并开启')
+    expect(request).toHaveBeenLastCalledWith('/reservations/email/verify', {
+      method: 'POST',
+      body: JSON.stringify({ code: '012345' }),
+    })
+    expect(wrapper.text()).toContain('s***@example.test')
+    vi.mocked(request).mockResolvedValueOnce(undefined)
+    await click('停用邮件并解绑')
+    expect(request).toHaveBeenLastCalledWith('/reservations/email', { method: 'DELETE' })
+    expect(wrapper.text()).not.toContain('s***@example.test')
+  })
+  it('keeps inbox usable when mail is unavailable', async () => {
+    await render()
+    vi.mocked(request).mockResolvedValueOnce([])
+    await tab('站内提醒')
+    vi.mocked(request).mockResolvedValueOnce({ available: false, enabled: false })
+    await click('设置邮件提醒')
+    expect(wrapper.text()).toContain('当前未配置邮件服务')
+    expect(wrapper.text()).not.toContain('发送验证码')
+    expect(wrapper.text()).toContain('暂无站内提醒')
   })
   it('changes only the local window hint at the deadline', async () => {
     vi.mocked(request).mockResolvedValue([

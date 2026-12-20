@@ -65,13 +65,18 @@ PR的verify覆盖文档、后端PostgreSQL/HTTP及前端检查、真实HTTP、�
 ### 验证方法与实测结果
 
 - Windows，JDK 21，PostgreSQL 17 独立回环实例。用 `CAMPUS_TEST_PG_URL`、`CAMPUS_TEST_PG_USER`、`CAMPUS_TEST_PG_PASSWORD` 选择临时库，在 backend 运行 `mvnw.cmd -B verify`。resource-app 64 项、workflow-app 52 项通过，无跳过。
-- 仓库根目录执行 `python -X utf8 backend/resource-app/scripts/m1-mutation-probe.py`。[脚本](../backend/resource-app/scripts/m1-mutation-probe.py) 在临时副本删除重叠校验、放宽开始时刻边界、取消维修并集。三条断言分别捕获未抛错、SKIPPED 变 SENT、36 变 48。恢复后 3 项通过，不另计入后端总数。
+- 仓库根目录执行 `python -X utf8 backend/resource-app/scripts/m1-mutation-probe.py`。[脚本](../backend/resource-app/scripts/m1-mutation-probe.py) 在邮件功能加入前的临时副本删除重叠校验、放宽开始时刻边界、取消维修并集。三条断言分别捕获未抛错、SKIPPED 变 SENT、36 变 48。恢复后 3 项通过，不另计入后端总数。
 - Node 24，按锁文件安装。Prettier 检查、`vitest run`（137 项）、`vue-tsc --noEmit`、`vite build` 通过。Windows 工作区格式检查按本机换行风格执行。
 - 双应用 JAR、Vite、独立 PostgreSQL 账号，按 CI 固定资源应用时钟。运行 `python -B -m unittest discover -s tests -p test_system_http.py -v` 通过 13 项，Playwright 以本地 Chrome 执行 `m1-` 通过 8 项，其中 7 项 fixture、1 项真实预约闭环。网络恢复 6 项和数据库隔离 4 项通过，临时测试入口将 Docker 内的 psql 换为本机 psql，保留原业务断言。未验证容器镜像或部署。
 
-### 本次通知范围
+### M1-F02-A 邮件推送增量
 
-M1-F02-A 仅交付站内提醒。SENT 表示站内事件已处理，不代表本人已读。邮件和微信推送未实现，不列入本次个人待办。课程要求与实测范围的差异见[验收记录](acceptance.md#m1-后续交付验收)。
+本节更新上文 V4/V5 阶段的通知范围。学生通过[邮箱设置](../frontend/src/components/ReservationEmail.vue)验证后，三类新站内事件可触发邮件。[V6 迁移](../backend/resource-app/src/main/resources/db/migration/V6__reservation_email.sql)保留旧记录，[投递器](../backend/resource-app/src/main/java/cn/campus/resource/ReservationEmailDispatcher.java)在事务外发信。发件配置、收件验证与中断风险见[部署说明](deployment.md#预约邮件提醒)。
+
+- 后端执行 `mvnw.cmd -B verify`，资源应用 70 项、流程应用 52 项通过。新增 6 项邮件集成测试可在 backend 下运行 `mvnw.cmd -pl resource-app "-Dtest=ResourceIntegrationTest#email*" test`。使用真实 PostgreSQL 和[本地 SMTP 收件端](../backend/resource-app/src/test/java/cn/campus/resource/TestSmtpServer.java)，覆盖验证码归属、过期和限流，三类邮件、重复扫描、拒收、重启、过期任务、解绑和签到后的跳过。
+- 前端 Vitest 139 项通过，格式、类型检查与构建通过。临时本机 SMTP 与 Chrome 联调在 375 像素宽度完成验证码收取、绑定、预约前邮件、状态刷新和解绑。未向外部邮箱发信，尚未验证生产发件账户和实际收件。
+- 本轮重新验证了 13 项真实 HTTP、6 项网络恢复、4 项账号隔离及 8 项 M1 浏览器测试（7 项 fixture 和 1 项真实预约流程），沿用上文的本机 PostgreSQL 与 Chrome 环境。工程检查发现的 23 项依赖外部环境的测试即前述 HTTP、网络恢复及账号隔离测试，不重复计算。
+- [破坏性测试脚本](../backend/resource-app/scripts/m1-mutation-probe.py) 新增邮件失败重试检查。临时副本把重试终止条件从第 3 次改为第 2 次，预期 SMTP 收件端的尝试次数断言失败。恢复后再次运行全部 4 个用例。
 
 ## 剩余事项与验收出口
 

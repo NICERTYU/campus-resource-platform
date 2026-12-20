@@ -542,7 +542,9 @@ class ResourceService {
                 "createdAt",
                 offset(rs, "created_at"),
                 "notificationStatus",
-                "AVAILABLE"),
+                "AVAILABLE",
+                "emailStatus",
+                Objects.requireNonNullElse(rs.getString("email_status"), "NOT_REQUESTED")),
         actor.id(),
         pageSize,
         offset);

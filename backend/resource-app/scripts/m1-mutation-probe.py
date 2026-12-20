@@ -14,6 +14,8 @@ cases = [
      "reuseRejectsOverlappingBookingsButAcceptsAdjacentOnes", "Expected cn.campus.resource.ApiError"),
     ("ReservationNotifications", "? < r.start_time", "? <= r.start_time",
      "startAndDeadlineAreExclusiveForLateScans", "expected: <SKIPPED> but was: <SENT>"),
+    ("ReservationEmailDispatcher", "if (claim.attempt() >= 3)", "if (claim.attempt() >= 2)",
+     "emailFailureStopsAtThreeAttemptsAndPreservesInbox", "expected: <3> but was: <2>"),
     ("ReservationStatistics", "hours(merge(maintenance), openings)", "hours(maintenance, openings)",
      "operationalStatisticsUseFullCountsClippedHoursAndMergedMaintenance",
      "expected: <36.0> but was: <48.0>"),

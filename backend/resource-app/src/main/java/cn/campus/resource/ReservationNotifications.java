@@ -37,12 +37,16 @@ class ReservationNotifications {
     var now = Timestamp.from(clock.instant());
     db.update("""
         INSERT INTO reservation_notifications(reservation_id,user_id,type,scheduled_at,
-                                              created_at,status,delivered_at)
-        SELECT r.id,r.user_id,n.type,?,?, 'SENT',?
+                                              created_at,status,delivered_at,
+                                              email_binding,email_status,email_next_at)
+        SELECT r.id,r.user_id,n.type,?,?, 'SENT',?,
+               m.binding, CASE WHEN m.binding IS NOT NULL THEN 'QUEUED' END,?
         FROM reservations r CROSS JOIN (VALUES ('NO_SHOW_CANCELLED'),('CANCELLED_NOTICE')) n(type)
+        LEFT JOIN reservation_email_settings m ON m.user_id=r.user_id AND m.code_hash IS NULL
+            AND n.type='NO_SHOW_CANCELLED'
         WHERE r.id=? AND r.status='NO_SHOW'
         ON CONFLICT(reservation_id,type) DO NOTHING
-        """, now, now, now, reservationId);
+        """, now, now, now, now, reservationId);
   }
 
   @Transactional
@@ -74,13 +78,17 @@ class ReservationNotifications {
           RETURNING n.*
         )
         INSERT INTO reservation_notifications(reservation_id,user_id,type,scheduled_at,
-                                              created_at,status,delivered_at)
-        SELECT reservation_id,user_id,CASE type
+                                              created_at,status,delivered_at,
+                                              email_binding,email_status,email_next_at)
+        SELECT p.reservation_id,p.user_id,CASE p.type
             WHEN 'PRE_START_REMINDER' THEN 'STARTING_SOON'
             WHEN 'NO_SHOW_WARNING' THEN 'CHECK_IN_REMINDER'
             WHEN 'CANCELLED_NOTICE' THEN 'NO_SHOW_CANCELLED'
-          END,scheduled_at,delivered_at,'SENT',delivered_at
-        FROM processed WHERE status='SENT'
+          END,scheduled_at,delivered_at,'SENT',delivered_at,
+          m.binding,CASE WHEN m.binding IS NOT NULL THEN 'QUEUED' END,delivered_at
+        FROM processed p LEFT JOIN reservation_email_settings m
+          ON m.user_id=p.user_id AND m.code_hash IS NULL
+        WHERE p.status='SENT'
         ON CONFLICT(reservation_id,type) DO NOTHING
         """, now, now, now, now);
   }

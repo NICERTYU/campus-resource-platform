@@ -51,6 +51,7 @@ export interface ReservationNotification {
   type: 'STARTING_SOON' | 'CHECK_IN_REMINDER' | 'NO_SHOW_CANCELLED'
   createdAt: string
   notificationStatus: 'AVAILABLE'
+  emailStatus?: 'NOT_REQUESTED' | 'QUEUED' | 'SENDING' | 'ACCEPTED' | 'FAILED' | 'SKIPPED'
 }
 export interface ReservationStatisticsRow {
   classroomId: number

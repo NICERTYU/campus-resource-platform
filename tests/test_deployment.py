@@ -19,6 +19,18 @@ class DeploymentBoundaryTests(unittest.TestCase):
         self.assertEqual(config.count("proxy_set_header X-Request-Id $campus_request_id;"), 2)
         self.assertEqual(config.count("proxy_set_header X-Forwarded-Proto $campus_forwarded_proto;"), 2)
 
+    def test_mail_configuration_is_optional_and_scoped_to_resource(self):
+        config = (ROOT / "deploy/compose.yml").read_text()
+        before, resource = config.split("\n  resource:\n", 1)
+        resource, after = resource.split("\n  workflow:\n", 1)
+        self.assertNotIn("SMTP_", before + after)
+        template = (ROOT / "deploy/.env.example").read_text().splitlines()
+        for key, default in {"HOST": "", "USERNAME": "", "PASSWORD": "", "FROM": "",
+                             "PORT": "587", "SECURITY": "starttls"}.items():
+            name = "SMTP_" + key
+            self.assertIn(name + "=" + default, template)
+            self.assertIn(name + ": ${" + name + ":-" + default + "}", resource)
+
     def test_database_and_module_ports_not_published(self):
         config = (ROOT / "deploy/compose.yml").read_text()
         for service in ("db", "resource", "workflow"):

@@ -8,6 +8,10 @@ server:
         same-site: lax
         secure: ${COOKIE_SECURE:false}
 spring:
+  task:
+    scheduling:
+      pool:
+        size: 2
   datasource:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/campus}
     username: ${DB_USERNAME:campus_resource}
@@ -23,6 +27,13 @@ spring:
 campus:
   module-key: ${MODULE_KEY}
   seed: false
+  mail:
+    host: ${SMTP_HOST:}
+    port: ${SMTP_PORT:587}
+    security: ${SMTP_SECURITY:starttls}
+    username: ${SMTP_USERNAME:}
+    password: ${SMTP_PASSWORD:}
+    from: ${SMTP_FROM:}
   timeout-scan-ms: 30000
 management:
   endpoints:

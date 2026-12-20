@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import PageHeading from '../components/PageHeading.vue'
+import ReservationEmail from '../components/ReservationEmail.vue'
 import PagePager from '../components/PagePager.vue'
 import { usePagination } from '../lib/pagination'
 import StatusTag from '../components/StatusTag.vue'
@@ -12,6 +13,14 @@ import { reasonLabel } from '../lib/status'
 import { useAuth } from '../stores/auth'
 import type { Reservation, Violation, ReservationNotification, Notification } from '../lib/types'
 const auth = useAuth()
+const emailLabel = {
+  NOT_REQUESTED: '',
+  ACCEPTED: '邮件服务器已接收',
+  QUEUED: '邮件排队或等待重试',
+  SENDING: '正在提交邮件',
+  FAILED: '邮件发送失败',
+  SKIPPED: '邮件已跳过',
+}
 const records = ref<Reservation[]>([]),
   violations = ref<Violation[]>([]),
   notifications = ref<ReservationNotification[]>([]),
@@ -289,6 +298,7 @@ onUnmounted(() => {
       <p class="muted">
         仅展示服务端已保存的站内提醒，不代表短信、邮件或微信已送达。点击刷新记录获取最新结果。
       </p>
+      <ReservationEmail v-if="auth.has('STUDENT')" />
       <article
         v-for="event in notifications"
         :key="event.id"
@@ -302,7 +312,12 @@ onUnmounted(() => {
             >{{ dateTime(event.createdAt) }} · 事件发生时的提醒，当前状态请查看预约</small
           >
         </div>
-        <el-tag type="info">站内可查询</el-tag>
+        <div>
+          <el-tag type="info">站内可查询</el-tag>
+          <p v-if="event.emailStatus && emailLabel[event.emailStatus]" class="muted">
+            {{ emailLabel[event.emailStatus] }}
+          </p>
+        </div>
       </article>
       <el-empty
         v-if="!error && !notifications.length"
@@ -329,7 +344,11 @@ onUnmounted(() => {
         >
         <el-table-column label="处理时间"
           ><template #default="{ row }">{{
-            row.deliveredAt ? dateTime(row.deliveredAt) : '待处理'
+            row.status === 'SKIPPED'
+              ? '已跳过'
+              : row.deliveredAt
+                ? dateTime(row.deliveredAt)
+                : '待处理'
           }}</template></el-table-column
         >
       </el-table>

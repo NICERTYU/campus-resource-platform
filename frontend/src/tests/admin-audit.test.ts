@@ -3,6 +3,7 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import ElementPlus from 'element-plus'
 import Admin from '../pages/Admin.vue'
+import { campusDate, isoHour } from '../lib/time'
 import { useAuth } from '../stores/auth'
 import { request } from '../lib/api'
 
@@ -84,4 +85,41 @@ describe('admin dual-application audit logs', () => {
     expect(wrapper.text()).toContain('edge:wf-req-2')
     wrapper.unmount()
   })
+})
+
+it('requests seat statistics through the following midnight and clears stale rows on room changes', async () => {
+  vi.mocked(request).mockImplementation(async (path) => {
+    if (path === '/admin/classrooms')
+      return [{ id: 7, name: '知行101', openTime: '08:00', closeTime: '22:00' }]
+    if (path === '/admin/settings') return { maxReservationHours: 4 }
+    if (path.startsWith('/admin/seat-statistics'))
+      return [{ classroomName: '统计结果', utilizationRate: 0.25 }]
+    return []
+  })
+  const wrapper = mount(Admin, { global: { plugins: [ElementPlus] } })
+  await flushPromises()
+  await wrapper
+    .findAll('[role="tab"]')
+    .find((tab) => tab.text() === '运营统计')!
+    .trigger('click')
+  async function query() {
+    await wrapper
+      .findAll('button')
+      .find((button) => button.text() === '查询统计')!
+      .trigger('click')
+    await flushPromises()
+    return new URL(vi.mocked(request).mock.calls.at(-1)![0], 'http://localhost').searchParams
+  }
+  const all = await query()
+  expect(all.get('to')).toBe(isoHour(campusDate(), 24))
+  expect(all.has('classroomId')).toBe(false)
+  expect(wrapper.text()).toContain('25.0%')
+  wrapper
+    .findAllComponents({ name: 'ElSelect' })
+    .find((select) => select.props('placeholder') === '全部教室')!
+    .vm.$emit('update:modelValue', 7)
+  await flushPromises()
+  expect(wrapper.text()).not.toContain('统计结果')
+  expect((await query()).get('classroomId')).toBe('7')
+  wrapper.unmount()
 })

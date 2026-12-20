@@ -47,7 +47,7 @@
 | 故障现象 | 首责定界方 | 排查证据链 | 协作方 |
 | --- | --- | --- | --- |
 | 登录失效、CSRF 拒绝、账号权限/院系错误 | 公共层 D（郭威） | `resource.audit_logs`、`Sessions`、`/internal/v1/identity` 响应与 `requestId` | 触发调用的业务组 |
-| M1 并发重复预约、签到窗口、违约或统计口径 | M1 组（张子杨、程一帆） | `resource.reservations`、`seat_slots`、`violations`、`ReservationStatistics` | 涉及教室锁/限制冲突时协同 D |
+| M1 并发重复预约、签到窗口、违约或统计口径 | M1 组（张子杨、程一帆） | `resource.reservations`、`seat_slots`、`violations`、[ReservationNotifications](../backend/resource-app/src/main/java/cn/campus/resource/ReservationNotifications.java)、[ReservationStatistics](../backend/resource-app/src/main/java/cn/campus/resource/ReservationStatistics.java) | 涉及教室锁/限制冲突时协同 D |
 | M2 审批流转、节点白名单、revision 冲突、期限计算 | M2 组（乔梦涵、杨臻） | `workflow.classroom_applications`、`application_history`、`ApprovalPolicy` | 涉及占用写回时协同 D |
 | M3 工单状态、返修/改派、超时升级、评价权限 | M3 业务（宋诺金） | `workflow.repair_orders`、`repair_history`、`repair_escalations`、`repair_reviews` | 涉及维修下架/恢复时协同 D |
 | 申请或工单滞留 `PROCESSING`、远端超时/丢响应、限制未释放或误释放 | 公共层 D（郭威）牵头，调用方共同复核 | 三段核对：业务表 `pending_action`/`last_error` → `workflow.outbox` 版本与状态 → `resource.restrictions` 版本与 `active`/`released_at` | M2 或 M3 负责人 |
@@ -58,7 +58,7 @@
 遵循“未完成事项必须留在追踪表中，不得隐藏或伪装完成”的原则，以下公共层取舍与边界明确登记如下：
 
 1. **固定角色枚举 vs 动态自定义角色（课程任务书附件 1 第 1.2 条）**：当前实现采用固定四角色（`STUDENT`/`APPLICANT`/`ADMIN`/`TECHNICIAN`）与 M2 审核人白名单配置，未实现后台自由新建自定义角色与权限表。取舍理由为首版及期末优先保证并发占用、跨模块可靠性、账号安全与可重复部署的确定性；后续若扩展细粒度“教室管理员/运营管理员”，应通过新增 `roles`/`role_permissions` Flyway 迁移平滑演进。
-2. **外部通知推送边界**：公共层尚未接入邮件/微信外部推送渠道，目前仅提供站内持久化事件并要求界面如实区分“站内可查”与“外部已送达”。
+2. **外部通知推送边界**：M1 在资源应用内负责预约提醒的生成、去重与本人查询。M1 维护独立的邮箱验证、订阅与 SMTP 投递。D 提供登录身份、CSRF 和部署配置入口。发件凭据仅传入资源应用，邮箱不进入公共用户模型。SMTP 接受与本人收件分别核实，微信渠道未接入。
 3. **M2 超时自动解除在申请人失权时的 403 边界（已修复）**：[M2 多级审批](m2-approval.md) 此前提请公共层复核该边界；现已在内部限制契约中增加受 `X-Module-Key` 保护的 `systemRelease` 语义（仅限 `M2` 且 `active=false`），系统超期补偿解除不再受原申请人停用/失权阻断，并同步在 `OutboxProcessor` 中统一应用 `Clock` 与指数退避重试。
 4. **单台华为云服务器的多环境共享风险**：测试与生产共用单台宿主机时存在资源与故障域共享风险；实际云主机仅验证了单套测试环境（1.6 GiB RAM + 2 GiB swap），不能宣称已完成双环境并发负载容量认证。
 

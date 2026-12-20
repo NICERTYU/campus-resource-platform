@@ -5,7 +5,7 @@ import PageHeading from '../components/PageHeading.vue'
 import PagePager from '../components/PagePager.vue'
 import { usePagination } from '../lib/pagination'
 import { request, write, errorMessage } from '../lib/api'
-import { campusDate, dateTime } from '../lib/time'
+import { campusDate, dateTime, isoHour } from '../lib/time'
 import { actionLabel } from '../lib/status'
 import type { Classroom, Seat, Audit, SeatStatistic } from '../lib/types'
 const tab = ref('spaces'),
@@ -28,6 +28,7 @@ const tab = ref('spaces'),
   statistics = ref<SeatStatistic[]>([]),
   statisticsFrom = ref(campusDate(new Date(Date.now() - 6 * 86400000))),
   statisticsTo = ref(campusDate()),
+  statisticsClassroom = ref<number>(),
   statisticsLoading = ref(false)
 const blankRoom = () => ({
   id: undefined as number | undefined,
@@ -117,17 +118,33 @@ async function loadSeats() {
     error.value = errorMessage(e)
   }
 }
+let statisticsGeneration = 0
+watch([statisticsFrom, statisticsTo, statisticsClassroom], () => {
+  statisticsGeneration++
+  statistics.value = []
+  statisticsLoading.value = false
+})
 async function loadStatistics() {
-  if (!statisticsFrom.value || !statisticsTo.value) return
+  const generation = ++statisticsGeneration
+  statistics.value = []
+  error.value = ''
+  if (!statisticsFrom.value || !statisticsTo.value) {
+    error.value = '请选择完整的统计日期'
+    return
+  }
+  const query = new URLSearchParams({
+    from: isoHour(statisticsFrom.value, 0),
+    to: isoHour(statisticsTo.value, 24),
+  })
+  if (statisticsClassroom.value) query.set('classroomId', String(statisticsClassroom.value))
   statisticsLoading.value = true
   try {
-    statistics.value = await request<SeatStatistic[]>(
-      `/admin/seat-statistics?from=${encodeURIComponent(`${statisticsFrom.value}T00:00:00+08:00`)}&to=${encodeURIComponent(`${statisticsTo.value}T23:59:59+08:00`)}`,
-    )
+    const rows = await request<SeatStatistic[]>(`/admin/seat-statistics?${query}`)
+    if (generation === statisticsGeneration) statistics.value = rows
   } catch (e) {
-    error.value = errorMessage(e)
+    if (generation === statisticsGeneration) error.value = errorMessage(e)
   } finally {
-    statisticsLoading.value = false
+    if (generation === statisticsGeneration) statisticsLoading.value = false
   }
 }
 function editRoom(room?: Classroom) {
@@ -252,13 +269,24 @@ onMounted(load)
       <div class="table-toolbar">
         <div>
           <h3>座位使用统计</h3>
-          <p class="muted">按教室汇总预约、签到、取消、未签到和维修影响时长。</p>
+          <p class="muted">
+            最多查询31天。使用率为已签到预约时长占开放座位总时长的比例。维修时长按教室计算，重叠时段只计一次。
+          </p>
         </div>
         <el-button type="primary" :loading="statisticsLoading" @click="loadStatistics"
           >查询统计</el-button
         >
       </div>
       <div class="inline-fields">
+        <el-select
+          v-model="statisticsClassroom"
+          clearable
+          placeholder="全部教室"
+          aria-label="统计教室"
+          style="width: 180px"
+        >
+          <el-option v-for="room in rooms" :key="room.id" :label="room.name" :value="room.id" />
+        </el-select>
         <el-date-picker
           v-model="statisticsFrom"
           type="date"
@@ -283,8 +311,8 @@ onMounted(load)
           }}</template></el-table-column
         ><el-table-column prop="reservedHours" label="预约小时" width="100" /><el-table-column
           prop="usedHours"
-          label="签到小时"
-          width="100"
+          label="已签到预约小时"
+          width="135"
         /><el-table-column prop="cancelledCount" label="取消" width="70" /><el-table-column
           prop="noShowCount"
           label="未签到"

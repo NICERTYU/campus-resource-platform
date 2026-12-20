@@ -231,12 +231,23 @@ class DocumentationIntegrityTests(unittest.TestCase):
         section = re.split(r"^#{1,3} ", content[1], maxsplit=1, flags=re.M)[0]
         parts = re.split(r"^#### ([^\n]+)\n", section, flags=re.M)
         modules = dict(zip(parts[1::2], parts[2::2]))
+        # M1 and D share the resource application. A shared controller alone cannot
+        # identify which module owns reminder processing or the classroom lock.
+        owned_entries = {
+            "M1 座位预约": {"ReservationNotifications.java", "ReservationStatistics.java"},
+            "公共层 D 与发布工程": {"ClassroomOccupancy.java", "ResourceRestrictions.java"},
+        }
         for heading in ("M1 座位预约", "M2 整教室审批", "M3 报修工单", "公共层 D 与发布工程"):
             with self.subTest(module=heading):
                 self.assertIn(heading, modules)
                 paths = [local_target(link, plan, PROJECT_ROOT)
                          for link in markdown_destinations(modules[heading])]
                 files = [path.relative_to(PROJECT_ROOT) for path in paths if path and path.is_file()]
+                if heading in owned_entries:
+                    resource_sources = {path.name for path in files
+                                        if path.parts[:4] == ("backend", "resource-app", "src", "main")}
+                    self.assertFalse(owned_entries[heading] - resource_sources,
+                                     f"{heading} must link its own resource-app implementations")
                 self.assertTrue(any("main" in path.parts or path.parts[0] in ("deploy", "scripts")
                                     for path in files), "module needs an implementation entry")
                 self.assertTrue(any({"test", "tests", "e2e"}.intersection(path.parts)

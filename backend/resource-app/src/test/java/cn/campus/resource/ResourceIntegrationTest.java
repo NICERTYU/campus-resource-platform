@@ -28,6 +28,7 @@ class ResourceIntegrationTest {
       new AtomicReference<>(Instant.parse("2026-10-12T01:50:00Z"));
   final PostgreSQLContainer postgres = new TestPostgres();
   ConfigurableApplicationContext app;
+  TestSmtpServer smtp;
   ResourceService service;
   ResourceRestrictions restrictions;
   JdbcTemplate db;
@@ -59,7 +60,8 @@ class ResourceIntegrationTest {
   }
 
   @BeforeAll
-  void start() {
+  void start() throws Exception {
+    smtp = new TestSmtpServer();
     postgres.start();
     restart();
   }
@@ -69,6 +71,13 @@ class ResourceIntegrationTest {
         new SpringApplication(ResourceApplication.class, TestClock.class)
             .run(
                 "--server.port=0",
+                "--campus.mail.host=127.0.0.1",
+                "--campus.mail.port=" + smtp.port(),
+                "--campus.mail.from=campus@example.test",
+                "--campus.mail.security=local",
+                "--campus.mail.username=",
+                "--campus.mail.password=",
+                "--campus.mail.scan-ms=3600000",
                 "--spring.datasource.url=" + postgres.getJdbcUrl(),
                 "--spring.datasource.username=" + postgres.getUsername(),
                 "--spring.datasource.password=" + postgres.getPassword(),
@@ -81,17 +90,19 @@ class ResourceIntegrationTest {
   }
 
   @AfterAll
-  void stop() {
+  void stop() throws Exception {
+    if (smtp != null) smtp.close();
     if (app != null) app.close();
     postgres.stop();
   }
 
   @BeforeEach
   void clean() {
+    smtp.reset();
     TIME.set(Instant.parse("2026-10-12T01:50:00Z"));
     db.execute(
         "TRUNCATE"
-            + " audit_logs,idempotency_results,check_in_attempts,check_in_codes,violations,restrictions,seat_slots,reservations,seats,classrooms,user_roles,users"
+            + " reservation_email_limits,audit_logs,idempotency_results,check_in_attempts,check_in_codes,violations,restrictions,seat_slots,reservations,seats,classrooms,user_roles,users"
             + " RESTART IDENTITY CASCADE");
     db.update("UPDATE settings SET max_reservation_hours=4 WHERE id=1");
     app.getBean(DemoSeeder.class).seed();
@@ -99,6 +110,11 @@ class ResourceIntegrationTest {
 
   User user(String username) {
     return service.byUsername(username);
+  }
+
+  org.springframework.security.core.Authentication auth(String username) {
+    return new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
+        username, null);
   }
 
   OffsetDateTime from() {
@@ -120,7 +136,7 @@ class ResourceIntegrationTest {
     assertEquals(6, db.queryForObject("SELECT count(*) FROM users", Integer.class));
     assertEquals(72, db.queryForObject("SELECT count(*) FROM seats", Integer.class));
     assertEquals(
-        5,
+        6,
         db.queryForObject(
             "SELECT count(*) FROM flyway_schema_history WHERE success AND version IS NOT NULL",
             Integer.class));
@@ -158,7 +174,7 @@ class ResourceIntegrationTest {
               "SELECT display_name FROM resource_upgrade.users WHERE username='retained'",
               String.class));
       assertEquals(
-          5,
+          6,
           db.queryForObject(
               "SELECT count(*) FROM resource_upgrade.flyway_schema_history WHERE success AND"
                   + " version IS NOT NULL",
@@ -230,7 +246,7 @@ class ResourceIntegrationTest {
           from());
       var before =
           db.queryForList(
-              "SELECT * FROM resource_upgrade_v4.reservation_notifications ORDER BY id");
+              "SELECT id,reservation_id,user_id,type,scheduled_at,status,delivered_at,created_at FROM resource_upgrade_v4.reservation_notifications ORDER BY id");
       var checksum =
           db.queryForObject(
               "SELECT checksum FROM resource_upgrade_v4.flyway_schema_history WHERE version='4'",
@@ -242,9 +258,12 @@ class ResourceIntegrationTest {
               .defaultSchema("resource_upgrade_v4")
               .locations("classpath:db/migration")
               .load();
-      // migrate validates the published V4 checksum while applying the pending V5.
-      assertEquals(1, latest.migrate().migrationsExecuted);
+      // migrate validates the published V4 checksum while applying V5 and V6.
+      assertEquals(2, latest.migrate().migrationsExecuted);
       latest.validate();
+      assertEquals(0, db.queryForObject(
+          "SELECT count(*) FROM resource_upgrade_v4.reservation_notifications WHERE email_status IS NOT NULL",
+          Integer.class));
       assertEquals(
           checksum,
           db.queryForObject(
@@ -253,7 +272,7 @@ class ResourceIntegrationTest {
       assertEquals(
           before,
           db.queryForList(
-              "SELECT * FROM resource_upgrade_v4.reservation_notifications ORDER BY id"));
+              "SELECT id,reservation_id,user_id,type,scheduled_at,status,delivered_at,created_at FROM resource_upgrade_v4.reservation_notifications ORDER BY id"));
       assertEquals(
           1,
           db.queryForObject(
@@ -283,8 +302,7 @@ class ResourceIntegrationTest {
     var item = (Reservation) service.reserve(user("student"), booking(1), null, "merged-notify");
     TIME.set(from().minusMinutes(15).toInstant());
     service.sweep();
-    service.processNotifications();
-    service.processNotifications();
+    service.sweep();
     var student = login("student");
     var local = send(student, "GET", "/api/v1/reservations/notifications", null, null);
     assertEquals(200, local.statusCode(), local.body());
@@ -446,8 +464,8 @@ class ResourceIntegrationTest {
   void notificationProcessingIsIdempotentAndStatisticsAreAdminOnly() {
     Reservation item = (Reservation) service.reserve(user("student"), booking(1), null, "notify");
     TIME.set(from().minusMinutes(15).toInstant());
-    service.processNotifications();
-    service.processNotifications();
+    service.sweep();
+    service.sweep();
     assertEquals(
         1,
         db.queryForObject(
@@ -462,12 +480,13 @@ class ResourceIntegrationTest {
                 + " type='PRE_START_REMINDER'",
             String.class,
             item.id()));
-    var statistics = service.statistics(user("admin"), null, from(), from().plusDays(1));
+    var stats = app.getBean(ReservationStatistics.class);
+    var statistics = stats.seats(auth("admin"), null, from(), from().plusDays(1));
     assertEquals(3, statistics.size());
-    assertEquals(24, ((Number) statistics.getFirst().get("seatCount")).intValue());
+    assertEquals(24, statistics.getFirst().seatCount());
     assertThrows(
         ApiError.class,
-        () -> service.statistics(user("student"), null, from(), from().plusDays(1)));
+        () -> stats.seats(auth("student"), null, from(), from().plusDays(1)));
   }
 
   @Test
@@ -1222,6 +1241,246 @@ class ResourceIntegrationTest {
   }
 
   @Test
+  void reuseRejectsOverlappingBookingsButAcceptsAdjacentOnes() {
+    var student = user("student");
+    var old = (Reservation) service.reserve(student, booking(1), null, "source");
+    service.cancel(student, old.id(), null, "cancel");
+    var slot = new ReuseRequest(from(), from().plusHours(1));
+    service.reserve(student, booking(2), null, "another-seat");
+    assertEquals(
+        409, assertThrows(ApiError.class, () -> service.reuse(student, old.id(), slot, null, "overlap")).status);
+    var adjacent = new ReuseRequest(slot.endTime(), slot.endTime().plusHours(1));
+    var result = (Reservation) service.reuse(student, old.id(), adjacent, null, "adjacent");
+    assertEquals(1, result.seatId());
+    assertEquals(2, db.queryForObject("SELECT count(*) FROM seat_slots", Integer.class));
+  }
+
+  private static final String EMAIL = "/api/v1/reservations/email";
+  private static final String ADDRESS = "{\"email\":\"student@example.test\"}";
+
+  private String csrfFor(HttpClient client) throws Exception {
+    return json.readTree(send(client, "GET", "/api/v1/auth/csrf", null, null).body()).get("token").asText();
+  }
+
+  private String receivedCode() throws Exception {
+    var message = smtp.messages.getLast();
+    assertEquals("student@example.test", message.getAllRecipients()[0].toString());
+    var match = java.util.regex.Pattern.compile("验证码：([0-9]{6})").matcher(message.getContent().toString());
+    assertTrue(match.find());
+    return "{\"code\":\"" + match.group(1) + "\"}";
+  }
+
+  private void bind(HttpClient client) throws Exception {
+    var csrf = csrfFor(client);
+    assertEquals(204, send(client, "POST", EMAIL + "/code", ADDRESS, csrf).statusCode());
+    var verification = receivedCode();
+    var result = send(client, "POST", EMAIL + "/verify", verification, csrf);
+    assertEquals(200, result.statusCode(), result.body());
+    assertEquals("s***@example.test", json.readTree(result.body()).get("maskedAddress").asText());
+    assertFalse(result.body().contains("student@example.test"));
+    assertEquals(400, send(client, "POST", EMAIL + "/verify", verification, csrf).statusCode());
+    smtp.reset();
+  }
+
+  private String mailState() {
+    return service.notifications(user("student"), 1, 50).getFirst().get("emailStatus").toString();
+  }
+
+  @Test
+  void emailVerificationIsScopedThrottledAndExpires() throws Exception {
+    var client = login("student");
+    var csrf = csrfFor(client);
+    assertEquals(401, send(HttpClient.newHttpClient(), "GET", EMAIL, null, null).statusCode());
+    assertEquals(403, send(login("technician"), "GET", EMAIL, null, null).statusCode());
+    assertEquals(403, send(client, "POST", EMAIL + "/code", ADDRESS, null).statusCode());
+    assertEquals(400, send(client, "POST", EMAIL + "/code",
+        json.writeValueAsString(Map.of("email", "bad@example.test\r\nBcc: x@example.test")), csrf).statusCode());
+    assertEquals(204, send(client, "POST", EMAIL + "/code", ADDRESS, csrf).statusCode());
+    var code = receivedCode();
+    var other = login("student2");
+    assertEquals(400, send(other, "POST", EMAIL + "/verify", code, csrfFor(other)).statusCode());
+    assertEquals(429, send(other, "POST", EMAIL + "/code", ADDRESS, csrfFor(other)).statusCode());
+    assertEquals(429, send(client, "POST", EMAIL + "/code", ADDRESS, csrf).statusCode());
+    assertEquals(1, smtp.messages.size());
+    String wrong = code.contains("000000") ? code.replace("000000","111111") : "{\"code\":\"000000\"}";
+    for (int i = 0; i < 5; i++)
+      assertEquals(400, send(client, "POST", EMAIL + "/verify", wrong, csrf).statusCode());
+    assertEquals(400, send(client, "POST", EMAIL + "/verify", code, csrf).statusCode());
+    TIME.set(TIME.get().plusSeconds(60));
+    assertEquals(204, send(client, "POST", EMAIL + "/code", ADDRESS, csrf).statusCode());
+    TIME.set(TIME.get().plusSeconds(600));
+    assertEquals(400, send(client, "POST", EMAIL + "/verify", receivedCode(), csrf).statusCode());
+    app.getBean(ReservationEmailDispatcher.class).clearExpired();
+    assertEquals(0, db.queryForObject("SELECT count(*) FROM reservation_email_settings", Integer.class));
+  }
+
+  @Test
+  void emailSmtpDeliversEachReminderOnceIncludingNoShow() throws Exception {
+    bind(login("student"));
+    var worker = app.getBean(ReservationEmailDispatcher.class);
+    service.reserve(user("student"), booking(1), null, "mail");
+    service.reserve(user("student2"), booking(2), null, "unsubscribed");
+    int index = 0;
+    for (int minute : List.of(-15, 10, 15)) {
+      TIME.set(from().plusMinutes(minute).toInstant());
+      service.sweep();
+      service.sweep();
+      assertEquals("QUEUED", mailState());
+      try (var pool = Executors.newFixedThreadPool(2)) {
+        var a = pool.submit(worker::dispatch);
+        var b = pool.submit(worker::dispatch);
+        a.get();
+        b.get();
+      }
+      worker.dispatch();
+      assertEquals("ACCEPTED", mailState());
+      assertEquals(++index, smtp.messages.size());
+      var message = smtp.messages.getLast();
+      assertEquals("student@example.test", message.getAllRecipients()[0].toString());
+      assertTrue(message.getSubject().contains(List.of("即将开始","尚未签到","已自动取消").get(index - 1)));
+      assertTrue(message.getContent().toString().contains("2026-10-12 10:00"));
+      assertEquals("NOT_REQUESTED", service.notifications(user("student2"),1,50).getFirst().get("emailStatus"));
+    }
+    assertEquals(1, service.violations(user("student")).size());
+  }
+
+  @Test
+  void emailRetriesAfterRestartAndSkipsUnboundOrExpiredReminders() throws Exception {
+    bind(login("student"));
+    service.reserve(user("student"), booking(1), null, "mail");
+    service.sweep();
+    smtp.reject = true;
+    var worker = app.getBean(ReservationEmailDispatcher.class);
+    worker.dispatch();
+    worker.dispatch();
+    assertEquals(1, smtp.attempts.get());
+    assertEquals("QUEUED", mailState());
+    app.close();
+    TIME.set(TIME.get().plusSeconds(30));
+    smtp.reject = false;
+    restart();
+    worker = app.getBean(ReservationEmailDispatcher.class);
+    worker.dispatch();
+    assertEquals(1, smtp.messages.size());
+    assertEquals("ACCEPTED", mailState());
+    TIME.set(from().plusMinutes(10).toInstant());
+    service.sweep();
+    TIME.set(from().plusMinutes(15).toInstant());
+    worker.dispatch();
+    assertEquals("SKIPPED", mailState());
+    service.sweep();
+    var student = login("student");
+    assertEquals(204, send(student, "DELETE", EMAIL, null, csrfFor(student)).statusCode());
+    worker.dispatch();
+    assertEquals("SKIPPED", mailState());
+    assertEquals(1, smtp.messages.size());
+  }
+
+  @Test
+  void emailFailureStopsAtThreeAttemptsAndPreservesInbox() throws Exception {
+    bind(login("student"));
+    service.reserve(user("student"), booking(1), null, "mail");
+    service.sweep();
+    smtp.reject = true;
+    var worker = app.getBean(ReservationEmailDispatcher.class);
+    for (int second : List.of(0,30,90,180)) {
+      TIME.set(from().minusMinutes(10).plusSeconds(second).toInstant());
+      worker.dispatch();
+    }
+    assertEquals(3, smtp.attempts.get());
+    assertEquals("FAILED", mailState());
+    assertEquals("AVAILABLE", service.notifications(user("student"),1,50).getFirst().get("notificationStatus"));
+  }
+
+  @Test
+  void emailRecoversExpiredLeaseAndSuppressesCheckedInReminder() throws Exception {
+    bind(login("student"));
+    var item = (Reservation) service.reserve(user("student"), booking(1), null, "mail");
+    service.sweep();
+    var worker = app.getBean(ReservationEmailDispatcher.class);
+    db.update("""
+        UPDATE reservation_notifications SET email_status='SENDING',email_attempts=1,
+        email_next_at=? WHERE type='STARTING_SOON'
+        """, from().minusMinutes(8));
+    worker.dispatch();
+    assertTrue(smtp.messages.isEmpty());
+    TIME.set(from().minusMinutes(8).toInstant());
+    worker.dispatch();
+    assertEquals(1, smtp.messages.size());
+    TIME.set(from().plusMinutes(10).toInstant());
+    service.sweep();
+    service.checkIn(user("student"), item.id(), "246810", null, "in");
+    worker.dispatch();
+    assertEquals("SKIPPED", mailState());
+    assertEquals(1, smtp.messages.size());
+  }
+
+  @Test
+  void emailRejectsInsecureRelayAndFailedVerificationDoesNotSubscribe() throws Exception {
+    assertThrows(IllegalArgumentException.class, () ->
+        new ReservationMailer("mail.example.test", 25, "local", "", "", "campus@example.test"));
+    assertFalse(new ReservationMailer("", 587, "starttls", "", "", "").available());
+    var student = login("student");
+    smtp.reject = true;
+    var failed = send(student, "POST", EMAIL + "/code", ADDRESS, csrfFor(student));
+    assertEquals(503, failed.statusCode());
+    assertFalse(failed.body().contains("student@example.test"));
+    assertEquals(0, db.queryForObject("SELECT count(*) FROM reservation_email_settings", Integer.class));
+    service.reserve(user("student"), booking(1), null, "mail");
+    service.sweep();
+    assertEquals("NOT_REQUESTED", mailState());
+  }
+
+  private Notification plan(String type) {
+    return service.scheduledNotifications(user("student"), 1, 50).stream()
+        .filter(n -> type.equals(n.type())).findFirst().orElseThrow();
+  }
+
+  @Test
+  void restartSkipsExpiredPlanAndPublishesOnlyLiveReminder() {
+    var item = (Reservation) service.reserve(user("student"), booking(1), null, "restart");
+    db.update("DELETE FROM reservation_notifications WHERE type='NO_SHOW_WARNING'");
+    app.close();
+    TIME.set(from().plusMinutes(12).toInstant());
+    restart();
+    assertEquals("SKIPPED", plan("PRE_START_REMINDER").status());
+    assertNull(plan("PRE_START_REMINDER").deliveredAt());
+    var warning = plan("NO_SHOW_WARNING");
+    assertEquals("SENT", warning.status());
+    assertEquals(TIME.get(), warning.deliveredAt().toInstant());
+    TIME.set(from().plusMinutes(14).toInstant());
+    service.sweep();
+    assertEquals(warning, plan("NO_SHOW_WARNING"));
+    var inbox = service.notifications(user("student"), 1, 50);
+    assertEquals(1, inbox.size());
+    assertEquals("CHECK_IN_REMINDER", inbox.getFirst().get("type"));
+    TIME.set(from().plusMinutes(15).toInstant());
+    service.sweep();
+    service.sweep();
+    assertEquals("NO_SHOW", service.reservation(item.id()).status());
+    assertEquals("SENT", plan("CANCELLED_NOTICE").status());
+    assertEquals(2, service.notifications(user("student"), 1, 50).size());
+    assertEquals(1, service.violations(user("student")).size());
+  }
+
+  @Test
+  void startAndDeadlineAreExclusiveForLateScans() {
+    service.reserve(user("student"), booking(1), null, "boundary");
+    TIME.set(from().toInstant());
+    service.sweep();
+    assertEquals("SKIPPED", plan("PRE_START_REMINDER").status());
+    assertEquals("PENDING", plan("NO_SHOW_WARNING").status());
+    assertTrue(service.notifications(user("student"), 1, 50).isEmpty());
+    TIME.set(from().plusMinutes(15).toInstant());
+    service.sweep();
+    assertEquals("SKIPPED", plan("NO_SHOW_WARNING").status());
+    assertNull(plan("NO_SHOW_WARNING").deliveredAt());
+    var inbox = service.notifications(user("student"), 1, 50);
+    assertEquals(1, inbox.size());
+    assertEquals("NO_SHOW_CANCELLED", inbox.getFirst().get("type"));
+  }
+
+  @Test
   void remindersArePersistentScopedAndUniqueAtActualScanBoundaries() {
     service.reserve(user("student"), booking(1), null, "m1-remind");
     TIME.set(from().minusMinutes(15).minusSeconds(1).toInstant());
@@ -1306,6 +1565,15 @@ class ResourceIntegrationTest {
     assertEquals(336.0, row.capacitySeatHours(), 0.0001);
     assertEquals(36.0, row.maintenanceSeatHours(), 0.0001);
     assertEquals(1.0 / 336, row.utilization(), 0.0001);
+    var filtered = stats.seats(auth, 1L, from().plusMinutes(30), from().plusHours(14));
+    assertEquals(1, filtered.size());
+    var seat = filtered.getFirst();
+    assertEquals(1, seat.cancelledCount());
+    assertEquals(1, seat.noShowCount());
+    assertEquals(0.5, seat.usedHours(), 0.0001);
+    assertEquals(0.5, seat.reservedHours(), 0.0001);
+    assertEquals(0.5 / (24 * 11.5), seat.utilizationRate(), 0.000001);
+    assertEquals(1.5, seat.maintenanceHours(), 0.0001);
     db.update("UPDATE seats SET enabled=false WHERE classroom_id=1");
     assertNull(
         stats
@@ -1313,6 +1581,48 @@ class ResourceIntegrationTest {
             .rows()
             .getFirst()
             .utilization());
+  }
+
+  @Test
+  void seatReportClipsCapacityAndExcludesExpiredPendingWithoutWaitingForScanner() {
+    var stats = app.getBean(ReservationStatistics.class);
+    var start = from().minusHours(3);
+    var end = from().plusMinutes(30);
+    db.update("UPDATE seats SET enabled=false WHERE classroom_id=1 AND id>2");
+    var first = (Reservation) service.reserve(user("student"), booking(1), null, "checked");
+    service.checkIn(user("student"), first.id(), "246810", null, "in");
+    service.reserve(user("student2"), booking(2), null, "pending");
+    var row = stats.seats(auth("admin"), 1L, start, end).getFirst();
+    assertEquals(2, row.seatCount());
+    assertEquals(1, row.reservedHours());
+    assertEquals(0.5, row.usedHours());
+    assertEquals(0.1, row.utilizationRate(), 0.000001);
+    TIME.set(from().plusMinutes(15).toInstant());
+    assertEquals(0.5, stats.seats(auth("admin"), 1L, start, end).getFirst().reservedHours());
+    db.update("UPDATE classrooms SET enabled=false WHERE id=1");
+    var closed = stats.seats(auth("admin"), 1L, start, end).getFirst();
+    assertEquals(0, closed.seatCount());
+    assertEquals(0, closed.usedHours());
+    assertEquals(0, closed.utilizationRate());
+  }
+
+  @Test
+  void seatStatisticsRequireAdminAndFilterByRoomOverHttp() throws Exception {
+    String path = "/api/v1/admin/seat-statistics?from=2026-10-12T00:00:00Z&to=2026-10-13T00:00:00Z&classroomId=1";
+    assertEquals(401, send(HttpClient.newHttpClient(), "GET", path, null, null).statusCode());
+    var denied = send(login("student"), "GET", path, null, null);
+    assertEquals(403, denied.statusCode());
+    assertFalse(json.readTree(denied.body()).get("requestId").asText().isBlank());
+    var admin = login("admin");
+    var response = send(admin, "GET", path, null, null);
+    assertEquals(200, response.statusCode(), response.body());
+    var rows = json.readTree(response.body());
+    assertEquals(1, rows.size());
+    assertEquals(1, rows.get(0).get("classroomId").asLong());
+    assertEquals(24, rows.get(0).get("seatCount").asInt());
+    assertFalse(response.body().contains("userId"));
+    for (String date : List.of("2026-10-12", "2026-11-13"))
+      assertEquals(400, send(admin, "GET", path.replace("2026-10-13", date), null, null).statusCode());
   }
 
   @Test

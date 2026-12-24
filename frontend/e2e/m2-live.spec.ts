@@ -167,9 +167,9 @@ test('M2-YZ 真实HTTP权限矩阵：401、写操作与历史403、院系节点�
     const all = await list(admin)
     expect(all.map((record) => record.id)).toEqual(expect.arrayContaining([mine.id, theirs.id]))
     const next = await json<Application>(
-      await post(admin, `/classroom-applications/${mine.id}/approve`, {
+      await post(admin, `/classroom-applications/${mine.id}/refer`, {
         revision: mine.revision,
-        comment: '同院系初审',
+        comment: '需协调',
       }),
     )
     expect(next).toMatchObject({ status: 'PENDING', currentStep: 2, revision: mine.revision + 1 })
@@ -190,7 +190,7 @@ test('M2-YZ 真实HTTP权限矩阵：401、写操作与历史403、院系节点�
     const history = await json<ApprovalHistory[]>(
       await owner.get(`/api/v1/classroom-applications/${mine.id}/history`),
     )
-    expect(history.map((entry) => entry.action)).toEqual(['CREATE', 'APPROVE', 'REJECT'])
+    expect(history.map((entry) => entry.action)).toEqual(['CREATE', 'REFER', 'REJECT'])
     expect(history.every((entry) => !!entry.requestId)).toBe(true)
     await json(await post(other, `/classroom-applications/${theirs.id}/withdraw`))
     await available(student, room)

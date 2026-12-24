@@ -164,14 +164,23 @@ class OutboxProcessor {
                   && intent.action().equals("APPROVE")
                   && !time(business, "approval_deadline").toInstant().isAfter(clock.instant());
           if (approvalExpired && error == null) error = ApiException.conflict("审批期限已到，等待解除资源占用");
+          boolean multiStepApproval =
+              intent.type().equals("M2")
+                  && intent.action().equals("APPROVE")
+                  && number(business, "total_steps") == 2;
+          boolean needsCoordination =
+              multiStepApproval
+                  && error != null
+                  && error.status == 409
+                  && "ROOM_OCCUPIED".equals(error.code);
           boolean m2Retry =
               intent.type().equals("M2")
                   && (intent.action().equals("EXPIRE")
                       || intent.action().equals("WITHDRAW")
-                      || (intent.action().equals("APPROVE")
-                          && number(business, "total_steps") > 1
+                      || (multiStepApproval
                           && error != null
-                          && error.status == 409));
+                          && error.status == 409
+                          && !needsCoordination));
           if (error != null && (error.status >= 500 || m2Retry || approvalExpired)) {
             Duration delay = backoffDelay(retryDelayMs, intent.attempts());
             repo.jdbc()
@@ -232,6 +241,23 @@ class OutboxProcessor {
                   error == null ? null : error.code,
                   error == null ? null : error.status,
                   intent.id());
+          if (multiStepApproval && (error == null || needsCoordination)) {
+            long revision = number(business, "revision") + 1;
+            repo.jdbc()
+                .update(
+                    "UPDATE classroom_applications SET current_step=2,revision=? WHERE id=?",
+                    revision,
+                    intent.sourceId());
+            repo.history(
+                intent.sourceId(),
+                2,
+                revision,
+                needsCoordination ? "RESOURCE_CONFLICT" : "RESOURCE_CONFIRMED",
+                null,
+                needsCoordination ? limit(error.getMessage()) : "教室占用已确认",
+                intent.requestId(),
+                OffsetDateTime.now(clock));
+          }
           if (error == null)
             repo.audit(
                 intent.actorId(),

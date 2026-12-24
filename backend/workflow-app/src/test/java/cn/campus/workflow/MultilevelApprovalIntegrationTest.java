@@ -117,12 +117,14 @@ class MultilevelApprovalIntegrationTest {
     assertEquals(400, action(id, "approve", "first", Map.of(), null).statusCode());
     assertEquals(403, review(a, "approve", "final", null).statusCode());
     assertEquals(403, review(a, "approve", "otheradmin", null).statusCode());
-    var first = review(a, "approve", "first", "first-key");
+    assertEquals(403, review(a, "refer", "final", null).statusCode());
+    assertEquals(400, action(id, "refer", "first", Map.of("revision", 0), null).statusCode());
+    var first = review(a, "refer", "first", "first-key");
     assertEquals(200, first.statusCode());
     assertEquals(2, parse(first).path("currentStep").asInt());
     assertEquals("PENDING", parse(first).path("status").asText());
     assertEquals(0, CALLS.get());
-    assertEquals(first.body(), review(a, "approve", "first", "first-key").body());
+    assertEquals(first.body(), review(a, "refer", "first", "first-key").body());
     assertEquals(409, review(a, "approve", "first", null).statusCode());
     a = parse(first);
     assertEquals(403, review(a, "approve", "first", null).statusCode());
@@ -131,12 +133,15 @@ class MultilevelApprovalIntegrationTest {
     assertTrue(RESTRICTIONS.get(id).path("active").asBoolean());
     var h =
         parse(call("GET", "/classroom-applications/" + id + "/history", null, "applicant", null));
-    assertEquals(3, h.size());
+    assertEquals(4, h.size());
     assertEquals(11, h.get(1).path("actorId").asLong());
     assertEquals(12, h.get(2).path("actorId").asLong());
     assertEquals(2, h.get(2).path("step").asInt());
     assertEquals("review", h.get(2).path("comment").asText());
     assertTrue(h.get(2).hasNonNull("createdAt"));
+    assertEquals("RESOURCE_CONFIRMED", h.get(3).path("action").asText());
+    assertTrue(h.get(3).path("actorId").isNull());
+    assertEquals("系统", h.get(3).path("actorName").asText());
     assertEquals(
         403,
         call("GET", "/classroom-applications/" + id + "/history", null, "other", null)
@@ -179,7 +184,7 @@ class MultilevelApprovalIntegrationTest {
                 Map.of("purpose", "updated", "revision", a.path("revision").asLong()),
                 null));
     assertEquals(deadline, a.path("approvalDeadline").asText());
-    a = parse(review(a, "approve", "first", null));
+    a = parse(review(a, "refer", "first", null));
     a = parse(review(a, "return", "final", null));
     assertEquals(1, a.path("currentStep").asInt());
     assertEquals("PENDING", a.path("status").asText());
@@ -203,28 +208,32 @@ class MultilevelApprovalIntegrationTest {
       assertEquals(List.of(200, 409), statuses);
       assertEquals(
           2, db.queryForObject("SELECT current_step FROM classroom_applications", Integer.class));
-      assertEquals(0, CALLS.get());
+      assertEquals(1, CALLS.get());
+      assertEquals("APPROVED", state(a.path("id").asLong()));
     } finally {
       pool.shutdownNow();
     }
   }
 
   @Test
-  void conflictAndRestartRetryKeepProcessingAndOneSourceVersion() throws Exception {
-    var a = parse(review(create(), "approve", "first", null));
+  void occupiedRoomWaitsForCoordinatorEvenAfterItBecomesAvailable() throws Exception {
+    var a = create();
     long id = a.path("id").asLong();
     REMOTE.set(409);
-    var pending = review(a, "approve", "final", "final-key");
-    assertEquals(202, pending.statusCode());
-    assertEquals("PROCESSING", parse(pending).path("status").asText());
-    assertTrue(parse(pending).hasNonNull("lastError"));
+    var pending = review(a, "approve", "first", "initial-key");
+    assertEquals(200, pending.statusCode());
+    var coordination = parse(pending);
+    assertEquals("PENDING", coordination.path("status").asText());
+    assertEquals(2, coordination.path("currentStep").asInt());
+    assertTrue(coordination.hasNonNull("lastError"));
     REMOTE.set(200);
     retryFromRestart();
-    retryFromRestart();
-    assertEquals("APPROVED", state(id));
-    assertEquals(1, RESTRICTIONS.size());
-    assertEquals(1, RESTRICTIONS.get(id).path("version").asLong());
-    assertEquals(pending.body(), review(a, "approve", "final", "final-key").body());
+    assertEquals(1, CALLS.get());
+    assertEquals(403, review(coordination, "approve", "first", null).statusCode());
+    assertEquals(
+        "APPROVED", parse(review(coordination, "approve", "final", null)).path("status").asText());
+    assertTrue(RESTRICTIONS.get(id).path("active").asBoolean());
+    assertEquals(pending.body(), review(a, "approve", "first", "initial-key").body());
   }
 
   @Test
@@ -251,10 +260,10 @@ class MultilevelApprovalIntegrationTest {
 
   @Test
   void lostResponseThenExpiryReleasesOnlyMatchingSourceAndKeepsTombstone() throws Exception {
-    var a = parse(review(create(), "approve", "first", null));
+    var a = create();
     long id = a.path("id").asLong();
     LOST.set(1);
-    assertEquals(202, review(a, "approve", "final", null).statusCode());
+    assertEquals(202, review(a, "approve", "first", null).statusCode());
     assertTrue(RESTRICTIONS.get(id).path("active").asBoolean());
     db.update(
         "UPDATE classroom_applications SET approval_deadline=? WHERE id=?",
@@ -272,7 +281,7 @@ class MultilevelApprovalIntegrationTest {
 
   @Test
   void inFlightFinalApprovalCannotWinAgainstExpiryCompensation() throws Exception {
-    var a = parse(review(create(), "approve", "first", null));
+    var a = create();
     long id = a.path("id").asLong();
     var arrived = new CountDownLatch(1);
     var release = new CountDownLatch(1);
@@ -280,7 +289,7 @@ class MultilevelApprovalIntegrationTest {
     BLOCK.set(release);
     var pool = Executors.newSingleThreadExecutor();
     try {
-      var future = pool.submit(() -> review(a, "approve", "final", null));
+      var future = pool.submit(() -> review(a, "approve", "first", null));
       assertTrue(arrived.await(5, TimeUnit.SECONDS));
       db.update(
           "UPDATE classroom_applications SET approval_deadline=? WHERE id=?",
@@ -299,10 +308,10 @@ class MultilevelApprovalIntegrationTest {
 
   @Test
   void withdrawalWhileUnavailableSupersedesApprovalAndRecoversAfterRestart() throws Exception {
-    var a = parse(review(create(), "approve", "first", null));
+    var a = create();
     long id = a.path("id").asLong();
     REMOTE.set(503);
-    assertEquals(202, review(a, "approve", "final", null).statusCode());
+    assertEquals(202, review(a, "approve", "first", null).statusCode());
     assertEquals(202, action(id, "withdraw", "applicant", Map.of(), null).statusCode());
     REMOTE.set(200);
     retryFromRestart();
@@ -313,10 +322,10 @@ class MultilevelApprovalIntegrationTest {
 
   @Test
   void expiredReleaseFailureDoesNotPretendResourcesWereReleased() throws Exception {
-    var a = parse(review(create(), "approve", "first", null));
+    var a = create();
     long id = a.path("id").asLong();
     REMOTE.set(503);
-    review(a, "approve", "final", null);
+    review(a, "approve", "first", null);
     db.update(
         "UPDATE classroom_applications SET approval_deadline=? WHERE id=?",
         OffsetDateTime.now(clock),
@@ -397,10 +406,10 @@ class MultilevelApprovalIntegrationTest {
   @Test
   void expiryCompensationUsesSystemReleaseAndOutboxBackoffUsesInjectedClock() throws Exception {
     NOW.set(NOW.get().plus(Duration.ofDays(3)));
-    var a = parse(review(create(), "approve", "first", null));
+    var a = create();
     long id = a.path("id").asLong();
     REMOTE.set(503);
-    assertEquals(202, review(a, "approve", "final", null).statusCode());
+    assertEquals(202, review(a, "approve", "first", null).statusCode());
     var processor = new OutboxProcessor(repo, tx, client, clock, 5_000L);
     // Still before the 5-second backoff window even though NOW is 3 days ahead of DB clock.
     int callsAfterFirstFailure = CALLS.get();
@@ -425,7 +434,7 @@ class MultilevelApprovalIntegrationTest {
     assertFalse(RESTRICTIONS.get(id).path("active").asBoolean());
     assertTrue(RESTRICTIONS.get(id).path("systemRelease").asBoolean());
     // Normal user-initiated withdrawal sends systemRelease=false.
-    var normal = parse(review(parse(review(create(), "approve", "first", null)), "approve", "final", null));
+    var normal = parse(review(create(), "approve", "first", null));
     long normalId = normal.path("id").asLong();
     assertFalse(RESTRICTIONS.get(normalId).path("systemRelease").asBoolean());
     assertEquals(200, action(normalId, "withdraw", "applicant", Map.of(), null).statusCode());
@@ -451,17 +460,18 @@ class MultilevelApprovalIntegrationTest {
             "edge:wf-create-1");
     assertEquals(201, created.statusCode(), created.body());
     assertEquals("edge:wf-create-1", created.headers().firstValue("X-Request-ID").orElseThrow());
-    var approved = review(parse(created), "approve", "first", null);
+    var approved = review(parse(created), "refer", "first", null);
     assertEquals(200, approved.statusCode(), approved.body());
     assertEquals(401, call("GET", "/audit-logs", null, null, null).statusCode());
     assertEquals(403, call("GET", "/audit-logs", null, "applicant", null).statusCode());
     assertEquals(403, call("GET", "/audit-logs", null, "other", null).statusCode());
-    assertEquals(400, call("GET", "/audit-logs?page=1&pageSize=201", null, "first", null).statusCode());
+    assertEquals(
+        400, call("GET", "/audit-logs?page=1&pageSize=201", null, "first", null).statusCode());
     var page1 = call("GET", "/audit-logs?page=1&pageSize=1", null, "first", null);
     assertEquals(200, page1.statusCode(), page1.body());
     var rows1 = parse(page1);
     assertEquals(1, rows1.size());
-    assertEquals("APPROVE_STEP", rows1.get(0).path("action").asText());
+    assertEquals("REFER", rows1.get(0).path("action").asText());
     assertEquals("M2", rows1.get(0).path("sourceType").asText());
     var page2 = call("GET", "/audit-logs?page=2&pageSize=1", null, "first", null);
     assertEquals(200, page2.statusCode(), page2.body());
@@ -645,7 +655,11 @@ class MultilevelApprovalIntegrationTest {
         respond(
             e,
             REMOTE.get(),
-            Map.of("code", "RESOURCE_CONFLICT", "message", "resource unavailable or occupied"));
+            Map.of(
+                "code",
+                REMOTE.get() == 409 ? "ROOM_OCCUPIED" : "RESOURCE_ERROR",
+                "message",
+                "resource unavailable or occupied"));
         return;
       }
       long id = Long.parseLong(path.substring(path.lastIndexOf('/') + 1));

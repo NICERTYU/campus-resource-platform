@@ -168,7 +168,7 @@ describe('M2 approval page acceptance', () => {
     rows[0] = { ...rows[0]!, currentStep: 2, revision: 1 }
     pending.resolve(rows[0]!)
     await flushPromises()
-    expect(wrapper.text()).toContain('本级审核已通过，等待下一审批节点；尚未形成整室占用。')
+    expect(wrapper.text()).toContain('申请已转资源协调，尚未占用教室。')
   })
   it('distinguishes accepted resource synchronization and traces only the current revision', async () => {
     rows[0] = { ...rows[0]!, status: 'PROCESSING', pendingAction: 'WITHDRAW', revision: 3 }

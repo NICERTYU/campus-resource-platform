@@ -8,7 +8,7 @@ export interface ApprovalPolicy {
   reviewSteps: number[]
   legacyReview: boolean
 }
-export type ApprovalAction = 'approve' | 'reject' | 'return' | 'resubmit' | 'withdraw'
+export type ApprovalAction = 'approve' | 'refer' | 'reject' | 'return' | 'resubmit' | 'withdraw'
 export interface ApprovalFeedback {
   message: string
   hint: string
@@ -88,13 +88,17 @@ export function canPerformApprovalAction(
 ) {
   if (action === 'withdraw') return canWithdraw(record, user, now)
   if (action === 'resubmit') return canResubmitApplication(record, user, now)
+  if (action === 'refer' && (record.totalSteps !== 2 || record.currentStep !== 1)) return false
   return canReviewApplication(record, user, policy, now)
 }
 
 export function approvalStage(record: Application) {
   if (record.totalSteps === 1) return '历史单级审批'
+  if (record.status === 'PROCESSING' && record.pendingAction === 'APPROVE')
+    return '系统检查教室占用'
   if (record.totalSteps === 2 && record.currentStep === 1) return '第 1 级 · 院系初审'
-  if (record.totalSteps === 2 && record.currentStep === 2) return '第 2 级 · 资源终审'
+  if (record.totalSteps === 2 && record.currentStep === 2)
+    return record.status === 'PENDING' ? '第 2 级 · 资源协调' : '资源处理'
   return '审批节点信息待确认'
 }
 
@@ -112,14 +116,14 @@ export function approvalNotice(record: Application, now = Date.now()) {
       return '审批期限已到，正在解除本申请占用；尚未确认恢复，请勿据此判断座位已空闲。'
     if (record.pendingAction === 'WITHDRAW')
       return '撤销请求已受理，正在解除本申请占用；尚未确认恢复。'
-    return '终审资源确认仍在处理中，系统将继续处理；尚未确认占用，请勿重复提交审批。'
+    return '资源确认仍在处理中，系统将继续处理；尚未确认占用，请勿重复提交审批。'
   }
   if (['PENDING', 'RETURNED'].includes(record.status) && approvalDeadlinePassed(record, now))
     return '已到审批截止时间，等待服务端确认超时撤销；当前不能再审核或补充重提。'
   if (record.status === 'EXPIRED') return '审批已超时撤销；如仍需使用教室，请重新申请。'
   if (record.status === 'RETURNED') return '请按退回意见补充用途后重新提交，原审批截止时间不延长。'
   if (record.status === 'PENDING' && record.currentStep === 2 && record.totalSteps === 2)
-    return '院系初审已通过，等待资源终审；目前尚未形成整室占用。'
+    return '等待资源管理员协调。需要更换教室或时段时，可撤销本申请并重新申请。'
   return ''
 }
 
@@ -137,8 +141,8 @@ export function approvalFailure(error: unknown): ApprovalFeedback {
 
 export function approvalResultMessage(action: ApprovalAction, record: Application) {
   if (record.status === 'PROCESSING') return approvalNotice(record)
-  if (action === 'approve' && record.status === 'PENDING')
-    return '本级审核已通过，等待下一审批节点；尚未形成整室占用。'
+  if ((action === 'approve' || action === 'refer') && record.status === 'PENDING')
+    return '申请已转资源协调，尚未占用教室。'
   if (record.status === 'APPROVED') return '审批已通过，资源服务已确认整室占用。'
   if (record.status === 'WITHDRAWN') return '申请已撤销；其他申请或维修产生的限制仍可能生效。'
   if (record.status === 'REJECTED') return '申请已驳回。'

@@ -129,10 +129,16 @@ class WorkflowWrites {
             var intent =
                 repo.jdbc().queryForMap("SELECT * FROM outbox WHERE id=?", state.outboxId());
             if (string(intent, "status").equals("REJECTED")) {
-              httpStatus = ((Number) intent.get("error_status")).intValue();
-              body =
-                  new Model.Error(
-                      string(intent, "error_code"), string(intent, "last_error"), requestId);
+              boolean sentForCoordination =
+                  body instanceof ApplicationView application
+                      && application.totalSteps() == 2
+                      && "ROOM_OCCUPIED".equals(string(intent, "error_code"));
+              if (!sentForCoordination) {
+                httpStatus = ((Number) intent.get("error_status")).intValue();
+                body =
+                    new Model.Error(
+                        string(intent, "error_code"), string(intent, "last_error"), requestId);
+              }
             } else if (!string(intent, "status").equals("DONE")) httpStatus = 202;
           }
           String response = json.writeValueAsString(body);

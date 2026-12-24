@@ -61,6 +61,16 @@ class WorkflowController {
     return response(service.applicationAction(user, id, "approve", key, input, requestId));
   }
 
+  @PostMapping("/classroom-applications/{id}/refer")
+  ResponseEntity<String> refer(
+      @RequestAttribute User user,
+      @RequestAttribute String requestId,
+      @RequestHeader(value = "Idempotency-Key", required = false) String key,
+      @PathVariable long id,
+      @RequestBody(required = false) ReviewInput input) {
+    return response(service.applicationAction(user, id, "refer", key, input, requestId));
+  }
+
   @PostMapping("/classroom-applications/{id}/reject")
   ResponseEntity<String> reject(
       @RequestAttribute User user,

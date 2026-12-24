@@ -134,22 +134,30 @@ class WorkflowService {
               repo.audit(user, "M2", id, "REJECT", requestId);
               return new Mutation("M2", id, null);
             }
+            case "refer" -> {
+              if (number(row, "total_steps") != 2 || number(row, "current_step") != 1)
+                throw ApiException.conflict("只有院系初审可以转资源协调");
+              Rules.text(comment, 1000, true);
+              recordReview(row, id, user, "REFER", comment, requestId);
+              repo.jdbc()
+                  .update(
+                      "UPDATE classroom_applications SET current_step=2,comment=?,last_error=NULL"
+                          + " WHERE id=?",
+                      comment,
+                      id);
+              repo.audit(user, "M2", id, "REFER", requestId);
+              return new Mutation("M2", id, null);
+            }
             case "approve" -> {
               if (!time(row, "start_time").toInstant().isAfter(clock.instant()))
                 throw ApiException.conflict("申请开始时间已到，不能再审批");
               repo.jdbc()
                   .update("UPDATE classroom_applications SET comment=? WHERE id=?", comment, id);
               recordReview(row, id, user, "APPROVE", comment, requestId);
-              if (number(row, "current_step") < number(row, "total_steps")) {
-                repo.jdbc()
-                    .update(
-                        "UPDATE classroom_applications SET"
-                            + " current_step=current_step+1,last_error=NULL WHERE id=?",
-                        id);
+              if (number(row, "current_step") < number(row, "total_steps"))
                 repo.audit(user, "M2", id, "APPROVE_STEP", requestId);
-                return new Mutation("M2", id, null);
-              }
-              return restrictions.stage("M2", id, row, true, user, requestId, "APPROVE", "APPROVED");
+              return restrictions.stage(
+                  "M2", id, row, true, user, requestId, "APPROVE", "APPROVED");
             }
             case "return" -> {
               Rules.text(comment, 1000, true);
@@ -174,12 +182,14 @@ class WorkflowService {
               recordReview(row, id, user, "WITHDRAW", null, requestId);
               if (current.equals("PROCESSING")) {
                 supersede(id);
-                return restrictions.stage("M2", id, row, false, user, requestId, "WITHDRAW", "WITHDRAWN");
+                return restrictions.stage(
+                    "M2", id, row, false, user, requestId, "WITHDRAW", "WITHDRAWN");
               }
               if (current.equals("APPROVED")) {
                 if (!time(row, "start_time").toInstant().isAfter(clock.instant()))
                   throw ApiException.conflict("已批准申请只能在开始前撤销");
-                return restrictions.stage("M2", id, row, false, user, requestId, "WITHDRAW", "WITHDRAWN");
+                return restrictions.stage(
+                    "M2", id, row, false, user, requestId, "WITHDRAW", "WITHDRAWN");
               }
               repo.jdbc()
                   .update(
@@ -303,7 +313,8 @@ class WorkflowService {
                         string(row, "applicant_name"),
                         string(row, "applicant_department"),
                         List.of("APPLICANT"));
-                return restrictions.stage("M2", id, row, false, owner, requestId, "EXPIRE", "EXPIRED")
+                return restrictions
+                    .stage("M2", id, row, false, owner, requestId, "EXPIRE", "EXPIRED")
                     .outboxId();
               }
               repo.jdbc()

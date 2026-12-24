@@ -43,7 +43,7 @@
 
 ## 流程应用（8082）
 
-M2 新申请使用两级审批及版本校验，完整状态矩阵、请求示例、配置和超时补偿见 [M2 多级审批](m2-approval.md)。原单级历史记录继续按原流程处理。
+M2 初审 approve 自动检查并占用资源。POST /classroom-applications/{id}/refer 仅限第一级，需 comment 说明协调原因并携带 revision。明确的时段占用冲突（内部 409 ROOM_OCCUPIED）或主动转协调均返回申请，PENDING/currentStep=2 表示待资源管理员协调。协调后 approve 重新检验资源，确认后才为 APPROVED。冲突解除不会触发后台自动批准。申请人可撤销后改选教室或时段；未取得确定结果的网络异常保持 PROCESSING 并重试。既有单级记录沿用原规则。
 
 - `GET/POST /classroom-applications`（创建 `{classroomId,startTime,endTime,purpose}`）。
 - `POST /classroom-applications/{id}/approve`、`/reject`、`/return` `{comment,revision}`；`/resubmit` `{purpose,revision}`；`/withdraw` 空对象。新两级申请必须带revision；旧单级记录兼容原comment请求。
@@ -60,7 +60,7 @@ M2 新申请使用两级审批及版本校验，完整状态矩阵、请求示�
 
 policy 的 steps 表示新建流程配置，已有记录的节点以自身 totalSteps/currentStep 为准。reviewSteps 与 legacyReview 来自当前账号的服务端策略；两级初审还须按记录 applicantDepartment 核对院系。策略请求失败时页面关闭审核操作，不回退成“ADMIN均可审批”。所有判定仍由后端最终校验。
 
-新两级记录示例：`{"id":101,"status":"PENDING","currentStep":2,"totalSteps":2,"revision":1,"approvalDeadline":"2026-10-28T09:00:00+08:00","applicantDepartment":"CS"}`；终审前仍未占用。策略示例：`{"steps":2,"timeout":"PT24H","reviewSteps":[2],"legacyReview":true}` 表示此账号只可操作两级流程的终审，旧单级记录另按legacyReview判断。
+新两级记录示例：`{"id":101,"status":"PENDING","currentStep":2,"totalSteps":2,"revision":1,"approvalDeadline":"2026-10-28T09:00:00+08:00","applicantDepartment":"CS"}`；待协调期间尚未占用。策略示例：`{"steps":2,"timeout":"PT24H","reviewSteps":[2],"legacyReview":true}` 表示此账号只可操作两级流程的终审，旧单级记录另按legacyReview判断。
 
 审核/退回/重提使用用户确认时的revision。409后刷新并重新确认，不自动换版本重放。错误例：`{"code":"STATE_CONFLICT","message":"申请已被更新，请刷新后重新操作","requestId":"m2-conflict-example"}`。页面展示响应的真实requestId；PROCESSING的排障编号从对应revision的审批历史取得，不以客户端随机值冒充。客户端时钟到期只关闭审核并提示等待服务端确认，不能自行把状态写成EXPIRED。
 
@@ -87,6 +87,6 @@ M3-04 验证上报至评价闭环、返修/改派、重复和并发、超时恢�
 - 返回 `{version,active,applied}`。相同版本同参数幂等；旧版本不执行并返回现有版本；相同版本不同内容409；解除保留版本墓碑。M2 创建检查个人预约、其他M2及M3；M3允许既有记录及多来源并存。来源归属教室不能变更。内部身份与命令响应携带请求标识。
 - 已提交的命令可由持有模块密钥的流程服务重发确认。来源、版本、有效状态、教室、时间和操作者一致时，资源服务返回当前结果和 `applied=false`，即使原操作者后来被停用或失去角色也适用。确认不修改限制或追加审计。对于 `systemRelease=true` 的 M2 超时补偿解除，凭有效 `X-Module-Key` 与已存在的原始申请人 `actorId` 允许释放占用并记录系统审计（`actor_id=null`），即使该申请人此后已被停用或移除角色也不阻塞释放。其他新版本和不匹配的命令仍按当前权限校验。
 
-跨应用操作先落库 outbox，网络在本地事务外，再提交最终状态。网络/5xx失败保留 pendingAction/lastError，按应用统一 `Clock` 执行指数退避重试（默认基础间隔 5 秒、上限 5 分钟，按 `due_at, id` 顺序扫描避免单条失败阻塞后续记录）。新两级M2的409资源冲突也保持PROCESSING并重试，超过审批期限后转为系统补偿解除（`systemRelease=true`）；旧单级M2及M3的确定性资源冲突回到先前状态。解除使用递增版本，不允许旧建立请求重新生效；被超时或撤销替代的旧意图为SUPERSEDED。
+跨应用操作先落库 outbox，网络在本地事务外，再提交最终状态。网络/5xx失败保留 pendingAction/lastError，按应用统一 `Clock` 执行指数退避重试（默认基础间隔 5 秒、上限 5 分钟，按 `due_at, id` 顺序扫描避免单条失败阻塞后续记录）。新两级M2的明确时段冲突转人工协调，版本不确定的409保持PROCESSING并重试，超过审批期限后转为系统补偿解除（`systemRelease=true`）；旧单级M2及M3的确定性资源冲突回到先前状态。解除使用递增版本，不允许旧建立请求重新生效；被超时或撤销替代的旧意图为SUPERSEDED。
 
 M3增量验证（2026-11-03）：Java 21/PostgreSQL 18.6双后端91项、前端99项、真实HTTP/故障恢复/数据库隔离21项及Chromium主流程4项通过。覆盖旧库迁移、时间边界、并发防重、真实进程重启、失败回滚、跨页失败隔离、锁定工单跳过及查询权限。初始派单沿用旧请求指纹，兼容历史幂等结果。外部推送未接入；人工评审和远端CI尚未验证。

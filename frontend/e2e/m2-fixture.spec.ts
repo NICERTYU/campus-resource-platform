@@ -95,7 +95,7 @@ test('@fixture M2 admins see only allowed stage and department; applicant is rea
     [1],
   )
   await expect(page.getByRole('button', { name: '通过申请' })).toHaveCount(1)
-  await expect(page.locator('.workflow-card').nth(1)).toContainText('第 2 级 · 资源终审')
+  await expect(page.locator('.workflow-card').nth(1)).toContainText('第 2 级 · 资源协调')
   await noHorizontalOverflow(page)
   await page.unrouteAll()
   await fixture(page, [record(101, { currentStep: 2 })], {

@@ -124,7 +124,8 @@ class ResourceRestrictions {
           if (input.active() && type.equals("M2")) {
             resources.access(actor, classroom);
             TimeRules.opening(classroom, input.startTime(), input.endTime());
-            if (input.endTime().toInstant().isBefore(clock.instant())) throw ApiError.conflict("申请时段已经结束");
+            if (input.endTime().toInstant().isBefore(clock.instant()))
+              throw ApiError.conflict("申请时段已经结束");
             boolean reservationConflict =
                 db.queryForObject(
                     "SELECT EXISTS(SELECT 1 FROM reservations r JOIN seats s ON s.id=r.seat_id"
@@ -146,7 +147,10 @@ class ResourceRestrictions {
                     stamp(input.endTime()),
                     stamp(input.startTime()));
             if (reservationConflict || restrictionConflict)
-              throw ApiError.conflict("申请时段存在预约或教室限制");
+              throw new ApiError(
+                  409,
+                  "ROOM_OCCUPIED",
+                  reservationConflict ? "申请时段已有座位预约，请协调或改选时段" : "申请时段已有整室占用或维修限制，请协调或改选教室");
           }
           Instant start =
               type.equals("M3") && input.active() && existing.isEmpty()

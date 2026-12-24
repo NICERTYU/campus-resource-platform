@@ -30,6 +30,14 @@ class ResourceController {
     return service.rooms(actor(auth));
   }
 
+  @GetMapping("/classrooms/{id}/repair-seats")
+  List<RepairSeat> repairSeats(Authentication auth, @PathVariable long id) {
+    var user = actor(auth);
+    service.require(user, "STUDENT");
+    service.access(user, service.room(id));
+    return service.repairSeats(id);
+  }
+
   @GetMapping("/seats/availability")
   List<Availability> availability(
       Authentication auth,

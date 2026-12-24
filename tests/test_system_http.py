@@ -116,10 +116,11 @@ class SystemHttpAcceptance(unittest.TestCase):
             self.assertEqual(record["currentStep"], 2)
         return record
 
-    def repair(self):
-        status, record = self.student.request("POST", "/repair-orders", {
-            "classroomId": self.room, "description": "验收插座故障 " + self.prefix,
-        })
+    def repair(self, seat=None):
+        body = {"classroomId": self.room, "description": "验收插座故障 " + self.prefix}
+        if seat is not None:
+            body["seatId"] = seat
+        status, record = self.student.request("POST", "/repair-orders", body)
         self.assertIn(status, (200, 201), record)
         status, record = self.admin.request("POST", "/repair-orders/%s/assign" % record["id"],
                                            {"technicianId": self.technician.user["id"]})
@@ -142,6 +143,44 @@ class SystemHttpAcceptance(unittest.TestCase):
         status, seats = self.student.request("GET", "/seats/availability?" + query)
         self.assertEqual(status, 200, seats)
         return seats
+
+    def test_technician_cannot_report_or_use_student_reservations(self):
+        self.assertEqual(403, self.reservation(self.technician)[0])
+        self.assertEqual(403, self.technician.request("POST", "/repair-orders", {
+            "classroomId": self.room, "description": "无学生角色",
+        })[0])
+        for path in ("/reservations/mine", "/notifications/mine", "/reservations/notifications",
+                     "/classrooms/%s/repair-seats" % self.room):
+            self.assertEqual(403, self.technician.request("GET", path)[0], path)
+
+    def test_seat_repair_uses_room_membership_and_only_blocks_selected_seat(self):
+        status, options = self.student.request("GET", "/classrooms/%s/repair-seats" % self.room)
+        self.assertEqual(200, status)
+        self.assertEqual(self.seats, [option["id"] for option in options])
+        self.assertEqual(400, self.student.request("POST", "/repair-orders", {
+            "classroomId": self.room, "seatId": 1, "description": "其他教室座位",
+        })[0])
+        first = self.repair(self.seats[0])
+        self.assertEqual(self.seats[0], first["seatId"])
+        self.assertEqual(options[0]["label"], first["seatLabel"])
+        self.assertEqual([False, True], [s["available"] for s in self.availability()])
+        self.assertEqual(409, self.reservation()[0])
+        self.assertIn(self.reservation(seat=self.seats[1])[0], (200, 201))
+        second = self.repair(self.seats[0])
+        self.accept(first)
+        self.assertEqual(["M3"], self.availability()[0]["restrictionTypes"])
+        self.accept(second)
+        self.assertEqual([True, False], [s["available"] for s in self.availability()])
+
+    def test_early_cancellation_removes_only_its_own_notification_plans(self):
+        status, first = self.reservation()
+        self.assertIn(status, (200, 201))
+        status, second = self.reservation(start=self.end, end=self.end + dt.timedelta(hours=1))
+        self.assertIn(status, (200, 201))
+        path = "/notifications/mine?pageSize=2"
+        self.assertEqual([second["id"]] * 2, [p["reservationId"] for p in self.student.request("GET", path)[1]])
+        self.assertEqual(200, self.student.request("POST", "/reservations/%s/cancel" % second["id"], {})[0])
+        self.assertEqual([first["id"]] * 2, [p["reservationId"] for p in self.student.request("GET", path)[1]])
 
     def test_T01_same_seat_concurrency_and_adjacent_hours(self):
         barrier = threading.Barrier(2)

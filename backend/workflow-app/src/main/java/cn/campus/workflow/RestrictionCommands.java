@@ -55,6 +55,7 @@ class RestrictionCommands {
             version,
             active,
             number(row, "classroom_id"),
+            (Long) row.get("seat_id"),
             start,
             end,
             user,

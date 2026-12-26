@@ -179,7 +179,7 @@ describe('M2-YZ honest progress and traceable errors', () => {
       approvalNotice({ ...record, status: 'PROCESSING', pendingAction: 'APPROVE' }, now),
     ).toContain('尚未确认占用')
     expect(approvalResultMessage('approve', { ...record, currentStep: 2 })).toContain(
-      '等待下一审批节点',
+      '已转资源协调',
     )
     expect(
       approvalResultMessage('approve', {

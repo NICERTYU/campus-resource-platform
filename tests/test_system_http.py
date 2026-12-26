@@ -108,12 +108,6 @@ class SystemHttpAcceptance(unittest.TestCase):
             "endTime": self.end.isoformat(), "purpose": "HTTP跨模块验收 " + self.prefix,
         })
         self.assertIn(status, (200, 201), record)
-        if record.get("totalSteps", 1) > 1:
-            status, record = self.admin.request("POST", "/classroom-applications/%s/approve" % record["id"],
-                                                {"comment": "初审同意", "revision": record["revision"]})
-            self.assertEqual(status, 200, record)
-            self.assertEqual(record["status"], "PENDING")
-            self.assertEqual(record["currentStep"], 2)
         return record
 
     def repair(self, seat=None):
@@ -207,10 +201,16 @@ class SystemHttpAcceptance(unittest.TestCase):
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             jobs = [pool.submit(book), pool.submit(approve)]
             results = [job.result(timeout=25) for job in jobs]
-        successes = sum(status in (200, 201) and data.get("status") != "PROCESSING" for status, data in results)
-        self.assertEqual(successes, 1, results)
-        self.assertTrue(any(status in (409, 202) for status, _ in results), results)
-        # A final approval conflict is durably pending; withdraw to cancel its retry.
+        (booking_status, booking), (review_status, review) = results
+        self.assertEqual(review_status, 200, review)
+        if booking_status in (200, 201):
+            self.assertEqual(booking["status"], "PENDING")
+            self.assertEqual((review["status"], review["currentStep"]), ("PENDING", 2))
+            self.assertTrue(review["lastError"])
+        else:
+            self.assertEqual(booking_status, 409, booking)
+            self.assertEqual(review["status"], "APPROVED")
+        # Release the booking or pending coordination created by this race.
         self.applicant.request("POST", "/classroom-applications/%s/withdraw" % application["id"], {})
 
     def test_T03_real_approval_withdrawal_and_rejection(self):
@@ -356,7 +356,7 @@ class SystemHttpAcceptance(unittest.TestCase):
         self.assertEqual(record["totalSteps"], 2)
         path = "/classroom-applications/%s" % record["id"]
         body = {"comment": "初审", "revision": record["revision"]}
-        status, reviewed = self.admin.request("POST", path + "/approve", body, key=self.prefix)
+        status, reviewed = self.admin.request("POST", path + "/refer", body, key=self.prefix)
         self.assertEqual(status, 200, reviewed)
         self.assertEqual(reviewed["currentStep"], 2)
         self.assertTrue(all(seat["available"] for seat in self.availability()))
@@ -366,27 +366,23 @@ class SystemHttpAcceptance(unittest.TestCase):
         self.assertEqual(result["status"], "APPROVED")
         status, history = self.applicant.request("GET", path + "/history")
         self.assertEqual(status, 200)
-        self.assertEqual([row["step"] for row in history], [1, 1, 2])
+        self.assertEqual([row["step"] for row in history], [1, 1, 2, 2])
         self.assertEqual(self.student.request("GET", path + "/history")[0], 403)
         self.assertEqual(self.applicant.request("POST", path + "/withdraw", {})[0], 200)
 
-    def test_T23_reservation_conflict_stays_processing_and_retry_recovers(self):
+    def test_T23_reservation_conflict_requires_coordinator_to_confirm(self):
         status, booking = self.reservation()
         self.assertIn(status, (200, 201), booking)
         application = self.application()
         path = "/classroom-applications/%s" % application["id"]
         status, pending = self.admin.request("POST", path + "/approve", {"comment": "终审", "revision": application["revision"]})
-        self.assertEqual(status, 202, pending)
-        self.assertEqual(pending["status"], "PROCESSING")
+        self.assertEqual(status, 200, pending)
+        self.assertEqual(pending["status"], "PENDING")
+        self.assertEqual(pending["currentStep"], 2)
         self.assertTrue(pending["lastError"])
         self.assertEqual(self.student.request("POST", "/reservations/%s/cancel" % booking["id"], {})[0], 200)
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            records = self.applicant.request("GET", "/classroom-applications")[1]
-            current = next(row for row in records if row["id"] == application["id"])
-            if current["status"] == "APPROVED":
-                break
-            time.sleep(0.2)
+        status, current = self.admin.request("POST", path + "/approve", {"comment": "已协调", "revision": pending["revision"]})
+        self.assertEqual(status, 200, current)
         self.assertEqual(current["status"], "APPROVED", current)
         self.assertEqual(self.applicant.request("POST", path + "/withdraw", {})[0], 200)
 

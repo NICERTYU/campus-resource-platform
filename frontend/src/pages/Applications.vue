@@ -60,6 +60,7 @@ let poll: ReturnType<typeof setInterval> | undefined,
   clock: ReturnType<typeof setInterval> | undefined
 const actionTitle: Record<ApprovalAction, string> = {
   approve: '通过',
+  refer: '转资源协调',
   reject: '驳回',
   withdraw: '撤销',
   return: '退回',
@@ -67,6 +68,9 @@ const actionTitle: Record<ApprovalAction, string> = {
 }
 const historyAction: Record<string, string> = {
   CREATE: '提交申请',
+  REFER: '初审通过并转资源协调',
+  RESOURCE_CONFLICT: '资源冲突，转协调',
+  RESOURCE_CONFIRMED: '系统确认占用',
   APPROVE: '审核通过',
   REJECT: '驳回',
   RETURN: '退回',
@@ -266,7 +270,7 @@ async function execute() {
   if (saving.value || !action.value || actionInvalid.value) return
   const selected = action.value,
     epoch = accessEpoch
-  if (['reject', 'return', 'resubmit'].includes(selected.type) && !comment.value.trim()) {
+  if (['refer', 'reject', 'return', 'resubmit'].includes(selected.type) && !comment.value.trim()) {
     ElMessage.warning('请填写原因或修改后的用途')
     return
   }
@@ -327,7 +331,7 @@ onUnmounted(() => {
   <PageHeading
     eyebrow="ROOM APPLICATIONS"
     :title="auth.isAdmin ? '让每场活动，妥善落座。' : '为下一场活动，申请空间。'"
-    description="院系初审 → 资源终审 → 确认整室占用。审批期限内可按意见补充材料。"
+    description="院系初审通过后自动检查并占用教室。有冲突或需协调的申请交由资源管理员处理。"
   >
     <el-button @click="refresh" :loading="loading">刷新</el-button>
     <el-button
@@ -396,6 +400,8 @@ onUnmounted(() => {
         <template v-if="allowed(r, 'approve')"
           ><el-button type="primary" :disabled="saving" @click="openAction(r, 'approve')"
             >通过申请</el-button
+          ><el-button v-if="allowed(r, 'refer')" :disabled="saving" @click="openAction(r, 'refer')"
+            >转资源协调</el-button
           ><el-button :disabled="saving" @click="openAction(r, 'reject')">驳回</el-button
           ><el-button :disabled="saving" @click="openAction(r, 'return')">退回</el-button></template
         >
@@ -515,7 +521,9 @@ onUnmounted(() => {
           ? '补充活动用途（至少2字）'
           : action?.type === 'approve'
             ? '审批意见（可选）'
-            : '填写退回或驳回原因（必填）'
+            : action?.type === 'refer'
+              ? '填写需要资源协调的原因（必填）'
+              : '填写退回或驳回原因（必填）'
       "
       maxlength="1000"
     />

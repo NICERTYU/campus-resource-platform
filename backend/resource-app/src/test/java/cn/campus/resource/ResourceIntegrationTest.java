@@ -136,7 +136,7 @@ class ResourceIntegrationTest {
     assertEquals(6, db.queryForObject("SELECT count(*) FROM users", Integer.class));
     assertEquals(72, db.queryForObject("SELECT count(*) FROM seats", Integer.class));
     assertEquals(
-        6,
+        7,
         db.queryForObject(
             "SELECT count(*) FROM flyway_schema_history WHERE success AND version IS NOT NULL",
             Integer.class));
@@ -174,7 +174,7 @@ class ResourceIntegrationTest {
               "SELECT display_name FROM resource_upgrade.users WHERE username='retained'",
               String.class));
       assertEquals(
-          6,
+          7,
           db.queryForObject(
               "SELECT count(*) FROM resource_upgrade.flyway_schema_history WHERE success AND"
                   + " version IS NOT NULL",
@@ -258,8 +258,8 @@ class ResourceIntegrationTest {
               .defaultSchema("resource_upgrade_v4")
               .locations("classpath:db/migration")
               .load();
-      // migrate validates the published V4 checksum while applying V5 and V6.
-      assertEquals(2, latest.migrate().migrationsExecuted);
+      // migrate validates the published V4 checksum while applying V5 through V7.
+      assertEquals(3, latest.migrate().migrationsExecuted);
       latest.validate();
       assertEquals(0, db.queryForObject(
           "SELECT count(*) FROM resource_upgrade_v4.reservation_notifications WHERE email_status IS NOT NULL",
@@ -426,6 +426,54 @@ class ResourceIntegrationTest {
     assertEquals(0, db.queryForObject("SELECT count(*) FROM seat_slots", Integer.class));
     assertThrows(
         ApiError.class, () -> service.checkIn(user("student"), item.id(), "246810", null, "r3"));
+  }
+
+  @Test
+  void seatRepairIsScopedForCheckInAndNoShowAndCannotChangeTarget() {
+    var student = user("student");
+    var other = user("student2");
+    var first = (Reservation) service.reserve(student, booking(1), null, "first");
+    var second = (Reservation) service.reserve(other, booking(2), null, "second");
+    var third = (Reservation) service.reserve(user("admin"), booking(3), null, "third");
+    var start = new RestrictionInput(1, true, 1, from(), null, user("technician").id(),
+        "seat-start", false, 1L);
+    assertTrue(restrictions.restriction("M3", 101, start).applied());
+    assertFalse(restrictions.restriction("M3", 101, start).applied());
+    var moved = new RestrictionInput(2, false, 1, from(), null, user("admin").id(),
+        "seat-moved", false, 2L);
+    assertEquals(409, assertThrows(ApiError.class,
+        () -> restrictions.restriction("M3", 101, moved)).status);
+    assertEquals(409, assertThrows(ApiError.class,
+        () -> service.checkIn(student, first.id(), "246810", null, "blocked")).status);
+    service.checkIn(other, second.id(), "246810", null, "allowed");
+    TIME.set(from().plusMinutes(15).toInstant());
+    service.sweep();
+    assertEquals("MAINTENANCE", service.reservation(first.id()).cancelReason());
+    assertEquals("CHECKED_IN", service.reservation(second.id()).status());
+    assertEquals("NO_SHOW", service.reservation(third.id()).status());
+    assertTrue(service.violations(student).isEmpty());
+    assertEquals(1, service.violations(user("admin")).size());
+  }
+
+  @Test
+  void cancellationWithdrawsPlansAndInboxBeforePagingAndKeepsHistory() throws Exception {
+    bind(login("student"));
+    var student = user("student");
+    var item = (Reservation) service.reserve(student, booking(1), null, "notify-before-cancel");
+    service.sweep();
+    assertEquals("QUEUED", mailState());
+    service.cancel(student, item.id(), null, "cancel");
+    assertTrue(service.notifications(student, 1, 50).isEmpty());
+    assertTrue(service.scheduledNotifications(student, 1, 50).isEmpty());
+    assertEquals(0, db.queryForObject("SELECT count(*) FROM reservation_notifications"
+        + " WHERE status='PENDING' OR email_status='QUEUED'", Integer.class));
+    assertEquals("CANCELLED", service.mine(student, 1, 1, "history").getFirst().status());
+    app.getBean(ReservationEmailDispatcher.class).dispatch();
+    assertTrue(smtp.messages.isEmpty());
+    TIME.set(from().plusMinutes(20).toInstant());
+    service.sweep();
+    assertTrue(service.notifications(student, 1, 50).isEmpty());
+    assertTrue(service.violations(student).isEmpty());
   }
 
   @Test

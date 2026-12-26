@@ -151,6 +151,8 @@ export interface Repair {
   id: number
   classroomId: number
   classroomName: string
+  seatId?: number | null
+  seatLabel?: string | null
   reporterId: number
   reporterName: string
   technicianId: number | null

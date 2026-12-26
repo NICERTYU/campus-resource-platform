@@ -43,6 +43,13 @@ describe('role navigation and responsive shell', () => {
     expect(text).not.toContain('教室申请')
     wrapper.unmount()
   })
+  it('shows only assigned work navigation for technicians', async () => {
+    const wrapper = await navigation(['TECHNICIAN'])
+    const links = wrapper.findAll('nav a')
+    expect(links.map((link) => link.attributes('href'))).toEqual(['/repairs'])
+    expect(links[0]!.text()).toContain('我的维修任务')
+    wrapper.unmount()
+  })
   it('shows applicant and administrator menus for a multi-role account', async () => {
     const wrapper = await navigation(['STUDENT', 'APPLICANT', 'ADMIN'])
     expect(wrapper.find('nav').text()).toContain('教室申请')

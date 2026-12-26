@@ -25,6 +25,8 @@ final class Models {
 
   record Seat(long id, long classroomId, String label, boolean hasPower, boolean enabled) {}
 
+  record RepairSeat(long id, String label) {}
+
   record Availability(
       long id,
       long classroomId,
@@ -77,7 +79,20 @@ final class Models {
       OffsetDateTime endTime,
       long actorId,
       String requestId,
-      Boolean systemRelease) {
+      Boolean systemRelease,
+      Long seatId) {
+    RestrictionInput(
+        long version,
+        boolean active,
+        long classroomId,
+        OffsetDateTime startTime,
+        OffsetDateTime endTime,
+        long actorId,
+        String requestId,
+        Boolean systemRelease) {
+      this(version, active, classroomId, startTime, endTime, actorId, requestId, systemRelease, null);
+    }
+
     RestrictionInput(
         long version,
         boolean active,

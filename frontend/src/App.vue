@@ -11,12 +11,28 @@ const auth = useAuth(),
   menuOpen = ref(false)
 const userRoles = computed(() => auth.user?.roles.map((role) => roleLabel[role]).join(' · '))
 const navigation = computed(() => [
-  { path: '/seats', label: '寻找座位', icon: '▦', detail: '安静学习，从这里开始' },
-  { path: '/bookings', label: '我的预约', icon: '◷', detail: '安排你的学习时间' },
+  ...(auth.has('STUDENT')
+    ? [
+        { path: '/seats', label: '寻找座位', icon: '▦', detail: '安静学习，从这里开始' },
+        { path: '/bookings', label: '我的预约', icon: '◷', detail: '安排你的学习时间' },
+      ]
+    : []),
   ...(auth.isAdmin || auth.has('APPLICANT')
     ? [{ path: '/applications', label: '教室申请', icon: '▤', detail: '活动与整室使用' }]
     : []),
-  { path: '/repairs', label: '报修服务', icon: '⌁', detail: '让空间保持良好状态' },
+  ...(auth.canRepair
+    ? [
+        {
+          path: '/repairs',
+          label:
+            auth.has('TECHNICIAN') && !auth.has('STUDENT') && !auth.isAdmin
+              ? '我的维修任务'
+              : '报修服务',
+          icon: '⌁',
+          detail: '让空间保持良好状态',
+        },
+      ]
+    : []),
   ...(auth.isAdmin
     ? [
         { path: '/admin', label: '空间与运营', icon: '⚙', detail: '基础数据与操作记录' },
@@ -46,7 +62,7 @@ async function logout() {
   <router-view v-if="['/login', '/register'].includes(route.path)" />
   <div v-else class="app-shell">
     <aside class="sidebar" :class="{ open: menuOpen }">
-      <router-link to="/seats" class="brand"
+      <router-link :to="auth.home" class="brand"
         ><span class="brand-mark">栖</span>
         <div>栖学<span>CAMPUS SPACES</span></div></router-link
       >

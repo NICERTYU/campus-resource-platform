@@ -45,6 +45,12 @@ class ResourceClient {
     return send("GET", "/internal/v1/classrooms/" + id, null, requestId, Classroom.class);
   }
 
+  List<RepairSeat> repairSeats(long classroomId, String requestId) {
+    return Arrays.asList(
+        send("GET", "/internal/v1/classrooms/" + classroomId + "/repair-seats",
+            null, requestId, RepairSeat[].class));
+  }
+
   List<User> users(String requestId) {
     return Arrays.asList(
         send("GET", "/internal/v1/users?role=TECHNICIAN", null, requestId, User[].class));
@@ -64,7 +70,8 @@ class ResourceClient {
             intent.end(),
             intent.actorId(),
             intent.requestId(),
-            systemRelease),
+            systemRelease,
+            intent.seatId()),
         intent.requestId(),
         RestrictionAck.class);
   }

@@ -7,8 +7,9 @@
 - `GET /auth/csrf` → `{token, headerName}`，先取得匿名会话的 token；登录后重新取 token。
 - `POST /auth/login` `{username,password}` → 用户；`GET /auth/me` → 用户；`POST /auth/logout`。
 - `POST /auth/register` `{username,password,displayName,department}` → 201 用户，不自动登录。匿名调用仍需先取得CSRF token；角色固定为STUDENT，院系仅CS或ART。用户名3至32位、英文字母开头，只含字母/数字/下划线，保存为小写且登录/唯一性不区分大小写；姓名去除首尾空白后1至120字符；密码至少8个Unicode字符且UTF-8编码不超过72字节。注册成功后返回登录页，不在URL或响应中携带密码。重复用户名409，无效参数或试图授予其他角色400。
-- 用户：`{id,username,displayName,department,roles}`。角色 `STUDENT,APPLICANT,ADMIN,TECHNICIAN`。
+- 用户：`{id,username,displayName,department,roles}`。角色 `STUDENT,APPLICANT,ADMIN,TECHNICIAN`。多角色按已授予的角色合并权限。个人预约、签到、取消、复用、个人预约记录、违约记录、提醒与故障上报仅限 STUDENT，缺少角色返回 403。教室申请人仍可查询座位可用性。
 - `GET /classrooms` → `[{id,name,building,floor,department,openTime,closeTime,enabled,seatCount}]`。
+- `GET /classrooms/{id}/repair-seats` → `[{id,label}]`，学生可查询本院系可访问教室的启用座位，不依赖预约时段。
 - `GET /seats/availability?classroomId=&startTime=&endTime=&hasPower=` → `[{id,classroomId,label,hasPower,available,restrictionTypes}]`，不可用不泄露他人资料。
 - `POST /reservations` `{seatId,startTime,endTime}`；`GET /reservations/mine`；`POST /reservations/{id}/cancel`；`POST /reservations/{id}/check-in` `{code}`。
 - `POST /reservations/{id}/reuse` `{startTime,endTime}` → 使用本人历史预约的座位发起一条新的预约；服务端重新校验时间、权限、开放时间、冲突和维修/审批限制，不复制原预约状态。
@@ -16,7 +17,7 @@
 - `GET /reservations/email` → 本人的 `{available,enabled,maskedAddress}`，如 `{"available":true,"enabled":true,"maskedAddress":"s***@example.org"}`。available 表示已配置 SMTP，enabled 表示已验证订阅。未绑定时 maskedAddress 为空。仅 STUDENT 可管理自己的邮箱，写操作均需 CSRF，不接收用户 ID。
 - `POST /reservations/email/code` 请求 `{"email":"student@example.org"}`，SMTP 接受验证邮件后返回 204。每账号及目标邮箱每分钟最多一次，超限 429。邮箱格式错误 400，已有绑定须先停用（409），未配置或发送失败 503。验证码有效 10 分钟，最多验证 5 次。该操作使用发送频率限制，不回放验证码。
 - `POST /reservations/email/verify` 请求 `{"code":"123456"}`，校验当前账号最近一次请求。错误、过期或已使用返回 400，成功返回邮箱设置。只对验证后新产生的站内事件投递。`DELETE /reservations/email` 停用并清除绑定，重复操作均返回 204。上述操作不在通用幂等表存储邮箱或验证码。
-- `GET /notifications/mine?page=1&pageSize=50` → 本人计划通知数组 `[{id,reservationId,type,scheduledAt,status,deliveredAt}]`；通知类型为 `PRE_START_REMINDER`、`NO_SHOW_WARNING`、`CANCELLED_NOTICE`，status为PENDING/SENT/SKIPPED。同一预约和类型只产生一条事件，启动补扫和重复扫描遵守同一规则。仅待签到预约在 [开始前15分钟, 开始) 和 [开始后10分钟, 签到截止) 生成对应站内提醒，错过窗口或已签到、取消的计划记为 SKIPPED，deliveredAt 为空。例如 10:00 的预约在 10:12 首次扫描，开始前提醒跳过，只产生未签到提醒。到 10:15 实际转为 NO_SHOW 时记录一次取消通知，维修免责不产生违约通知。SENT表示已处理为站内可查询事件，不表示短信、邮件或微信送达。该接口与下文 `/reservations/notifications` 分别按事件类型过滤，互不混入另一种响应格式。
+- `GET /notifications/mine?page=1&pageSize=50` → 本人计划通知数组 `[{id,reservationId,type,scheduledAt,status,deliveredAt}]`；通知类型为 `PRE_START_REMINDER`、`NO_SHOW_WARNING`、`CANCELLED_NOTICE`，status为PENDING/SENT/SKIPPED。用户取消预约后，两种通知列表均在分页之前排除该预约，待处理计划与待发邮件立即跳过。已处理记录保留用于追溯，历史预约仍可查询。签到后未到期的计划也立即跳过。同一预约和类型只产生一条事件，启动补扫和重复扫描遵守同一规则。仅待签到预约在 [开始前15分钟, 开始) 和 [开始后10分钟, 签到截止) 生成对应站内提醒，错过窗口或已签到、取消的计划记为 SKIPPED，deliveredAt 为空。例如 10:00 的预约在 10:12 首次扫描，开始前提醒跳过，只产生未签到提醒。到 10:15 实际转为 NO_SHOW 时记录一次取消通知，维修免责不产生违约通知。SENT表示已处理为站内可查询事件，不表示短信、邮件或微信送达。该接口与下文 `/reservations/notifications` 分别按事件类型过滤，互不混入另一种响应格式。
 - `GET /violations/mine` → 数组；管理端 `GET /admin/users`，`GET /admin/check-in-codes`，`GET /admin/audit-logs`，`GET/PUT /admin/settings`（`{maxReservationHours}`），`POST /admin/classrooms`，`PUT /admin/classrooms/{id}`，`POST /admin/classrooms/{id}/seats`，`PUT /admin/seats/{id}`。
 - 签到码由管理员每天为每教室设置，`PUT /admin/check-in-codes/{classroomId}` `{code}`，存储摘要，查询只返回已设置的教室及日期。演示初始化设置当天码 `246810`。
 - `GET /admin/seat-statistics?from=&to=&classroomId=` → 按教室返回 `seatCount,reservedHours,usedHours,utilizationRate,cancelledCount,noShowCount,maintenanceHours`；仅ADMIN可访问，统计范围为带偏移的 ISO 8601 半开区间 [from,to)，最长31天。例如 from=2026-10-12T09:30:00+08:00、to=2026-10-12T11:00:00+08:00（URL 中 + 编码为 %2B）。取消与未签到按相交记录计数。按当前启用教室、座位和上海开放时间计算容量；reservedHours 计未过签到截止的待签到及已签到、已完成预约，usedHours 只计后两类的预约时长，均裁剪至查询与开放区间。utilizationRate 为 usedHours 除以开放座位小时，零容量返回 0，不能据此推断个人实际在场时长。maintenanceHours 为开放时间内截至当前的 M3 教室维修小时（含已解除，重叠取并集，不乘座位数）。
@@ -49,10 +50,10 @@ M2 新申请使用两级审批及版本校验，完整状态矩阵、请求示�
 - `POST /classroom-applications/{id}/approve`、`/reject`、`/return` `{comment,revision}`；`/resubmit` `{purpose,revision}`；`/withdraw` 空对象。新两级申请必须带revision；旧单级记录兼容原comment请求。
 - `GET /classroom-applications/policy` → `{steps,timeout,reviewSteps,legacyReview}`；`GET /classroom-applications/{id}/history` → 逐次事件，仅申请人或管理员可读。
 - 申请：`{id,classroomId,classroomName,applicantId,applicantName,startTime,endTime,purpose,status,comment,pendingAction,lastError,currentStep,totalSteps,revision,approvalDeadline,applicantDepartment}`。状态 `PENDING,RETURNED,PROCESSING,APPROVED,REJECTED,WITHDRAWN,EXPIRED`，未确认远端前显示 PROCESSING；初审通过仍为PENDING并进入第2级。
-- `GET/POST /repair-orders`（创建 `{classroomId,description}`）。
+- `GET/POST /repair-orders`（学生创建 `{classroomId,description,seatId?}`，seatId 必须属于该教室且已启用，否则 400。缺省或 null 沿用整室报修和原幂等指纹）。
 - `POST /repair-orders/{id}/assign`：首次派单 `{technicianId}`，改派 `{technicianId,reason,expectedTechnicianId}`；`/start` 空对象，`/complete` `{note}`，`/accept` `{comment}`，`/return` `{comment}`（返修原因必填）。
-- 工单：`{id,classroomId,classroomName,reporterId,reporterName,technicianId,technicianName,description,status,note,comment,pendingAction,lastError,createdAt,repairDeadline}`。旧工单截止时间可暂为空，由扫描器按原始上报时间补齐。状态 `REPORTED,ASSIGNED,PROCESSING,IN_PROGRESS,AWAITING_ACCEPTANCE,ACCEPTED`。
-- 列表：管理员看全部，申请人仅自己，工单上报人或分派维修人员可查看。维修人员只能处理分派自己的工单。
+- 工单：`{id,classroomId,classroomName,seatId,seatLabel,reporterId,reporterName,technicianId,technicianName,description,status,note,comment,pendingAction,lastError,createdAt,repairDeadline}`。旧工单截止时间可暂为空，由扫描器按原始上报时间补齐。状态 `REPORTED,ASSIGNED,PROCESSING,IN_PROGRESS,AWAITING_ACCEPTANCE,ACCEPTED`。
+- 列表：管理员看全部，申请人仅自己，具有学生角色的上报人或具有维修角色的当前受派人可查看。维修人员只能处理分派自己的工单。
 - `GET /audit-logs?page=1&pageSize=50` → 仅 `ADMIN` 可访问，按 ID 倒序分页返回流程应用（M2/M3）操作日志 `[{id,actorId,sourceType,sourceId,action,requestId,createdAt}]`；非管理员返回 403，越界分页返回 400。
 - 两应用统一接受并回传 `[A-Za-z0-9._:-]{1,64}` 格式的 `X-Request-ID`；容器入口 Nginx 在上游已提供 `X-Request-Id` / `X-Forwarded-Proto` 时保持透传，缺失时回退为自身 `$request_id` 与 `$scheme`。
 
@@ -70,7 +71,7 @@ M3-03 沿用既有状态机。返修原因须由服务端校验为1至1000字；
 
 M3-01 默认处理期限为PT24H、扫描间隔60000毫秒，可经M3_REPAIR_TIMEOUT、M3_REPAIR_SCAN_MS调整。上报时固定截止时间，修改配置仅影响新工单；旧工单缺少截止时间时按created_at与首次处理时配置补齐。REPORTED、ASSIGNED、IN_PROGRESS及PROCESSING/START适用，到达截止时间触发一次一级升级；待验收和已验收不升级。返修不重置期限。升级与管理员站内提醒是同一条持久化事件，具有工单/级别唯一约束；页面显示不代表邮件或微信送达。不复用资源限制outbox，不变更维修状态或资源版本。部署首次启用可能升级旧积压工单，应由管理员评估。
 
-M3-02 `POST /repair-orders/{id}/review`接受`{rating,comment}`：rating为1至5整数，comment可空且最多1000字；仅报修人对ACCEPTED工单评价，每单一次。相同幂等键和内容返回原结果；重复评价409、越权403、无效输入400。`GET /repair-orders/{id}/review`仅管理员或报修人可读，未评价返回204。评价保留评价人和时间，不对外公开或改变维修状态。
+M3-02 `POST /repair-orders/{id}/review`接受`{rating,comment}`：rating为1至5整数，comment可空且最多1000字；仅具备学生角色的报修人对ACCEPTED工单评价，每单一次。相同幂等键和内容返回原结果；重复评价409、越权403、无效输入400。`GET /repair-orders/{id}/review`仅管理员或具备学生角色的报修人可读，未评价返回204。评价保留评价人和时间，不对外公开或改变维修状态。
 
 `GET /repair-orders/escalations?page=1&pageSize=50`仅ADMIN可读，分页规则沿用现有列表，按升级时间、ID倒序返回`{id,repairId,level,observedStatus,deadline,escalatedAt,requestId,notificationStatus}`。AVAILABLE仅表示站内提醒已持久化、可供管理员查询，不表示外部通知送达。扫描采用ID分页并逐单事务处理，失败记录不会阻塞后续分页。
 
@@ -81,9 +82,10 @@ M3-04 验证上报至评价闭环、返修/改派、重复和并发、超时恢�
 只在容器网络提供，均必须带 `X-Module-Key`。环境变量 `MODULE_KEY`，至少32字符；浏览器无法通过公共 Nginx 访问内部接口。
 
 - `POST /internal/v1/identity` `{cookie,csrfToken,write}` → 用户。资源应用解析 JSESSIONID 并检查实际 Session；write=true 时核对该 Session 的 CSRF。流程应用每次将收到的 Cookie/CSRF 转交验证，不接受客户端自报身份。
+- `GET /internal/v1/classrooms/{id}/repair-seats` → `[{id,label}]`，流程应用校验上报人的院系后使用，标签由资源应用提供。
 - `GET /internal/v1/classrooms/{id}` → 教室；`GET /internal/v1/users` → 可用于分派的用户。流程应用校验院系/资格。
 - 分派维修人员时使用 `/internal/v1/users?role=TECHNICIAN`，先按有效角色筛选，不因前200个学生账号占用名额而漏掉新维修人员。
-- `PUT /internal/v1/restrictions/{sourceType}/{sourceId}`，请求 `{version,active,classroomId,startTime,endTime,actorId,requestId,systemRelease?}`，M2 使用申请区间，M3 建立时使用服务端当前时间且 endTime=null。`systemRelease` 默认为 `false`（缺省兼容历史调用方）；仅当 `sourceType=M2` 且 `active=false`（系统审批超时自动补偿）时允许传 `true`，用于其他来源或 `active=true` 返回 400。
+- `PUT /internal/v1/restrictions/{sourceType}/{sourceId}`，请求 `{version,active,classroomId,startTime,endTime,actorId,requestId,systemRelease?,seatId?}`。seatId 只允许 M3 使用，未指定沿用整室限制及原命令指纹。指定后仅限制该座位的预约和签到，按座位判断维修免责。同一来源不可改变范围，整室申请审批仍需避开任一维修。先升级资源应用，再升级流程应用和前端。M2 使用申请区间，M3 建立时使用服务端当前时间且 endTime=null。`systemRelease` 默认为 `false`（缺省兼容历史调用方）；仅当 `sourceType=M2` 且 `active=false`（系统审批超时自动补偿）时允许传 `true`，用于其他来源或 `active=true` 返回 400。
 - 返回 `{version,active,applied}`。相同版本同参数幂等；旧版本不执行并返回现有版本；相同版本不同内容409；解除保留版本墓碑。M2 创建检查个人预约、其他M2及M3；M3允许既有记录及多来源并存。来源归属教室不能变更。内部身份与命令响应携带请求标识。
 - 已提交的命令可由持有模块密钥的流程服务重发确认。来源、版本、有效状态、教室、时间和操作者一致时，资源服务返回当前结果和 `applied=false`，即使原操作者后来被停用或失去角色也适用。确认不修改限制或追加审计。对于 `systemRelease=true` 的 M2 超时补偿解除，凭有效 `X-Module-Key` 与已存在的原始申请人 `actorId` 允许释放占用并记录系统审计（`actor_id=null`），即使该申请人此后已被停用或移除角色也不阻塞释放。其他新版本和不匹配的命令仍按当前权限校验。
 

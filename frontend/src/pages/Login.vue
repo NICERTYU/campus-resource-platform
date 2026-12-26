@@ -35,7 +35,7 @@ async function login() {
   loading.value = true
   try {
     await auth.login(username.value.trim(), password.value)
-    await router.push('/seats')
+    await router.push(auth.home)
   } catch (e) {
     error.value = errorMessage(e)
   } finally {

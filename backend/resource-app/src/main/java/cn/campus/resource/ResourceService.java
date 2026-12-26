@@ -211,6 +211,12 @@ class ResourceService {
         actor.has("ADMIN"));
   }
 
+  List<RepairSeat> repairSeats(long roomId) {
+    return db.query(
+        "SELECT id,label FROM seats WHERE classroom_id=? AND enabled ORDER BY id LIMIT 200",
+        (rs, n) -> new RepairSeat(rs.getLong("id"), rs.getString("label")), roomId);
+  }
+
   private Seat seat(long id) {
     return required(
         db.query(
@@ -232,17 +238,21 @@ class ResourceService {
 
   List<Availability> availability(
       User actor, long roomId, OffsetDateTime start, OffsetDateTime end, Boolean power) {
+    if (!actor.has("STUDENT") && !actor.has("APPLICANT") && !actor.has("ADMIN"))
+      throw ApiError.forbidden();
     Classroom room = room(roomId);
     access(actor, room);
     TimeRules.reservation(start, end, maxHours(), now());
     TimeRules.opening(room, start, end);
-    List<String> roomTypes = occupancy.restrictionTypes(roomId, start, end);
+    var restrictions = occupancy.restrictions(roomId, start, end);
     Set<Long> occupied = occupancy.occupiedSeats(roomId, start, end);
     return db.query(
         "SELECT * FROM seats WHERE classroom_id=? AND (?::boolean IS NULL OR has_power=?) ORDER BY"
             + " id LIMIT 200",
         (rs, n) -> {
-          var types = new ArrayList<>(roomTypes);
+          var types = new ArrayList<>(restrictions.roomTypes());
+          if (!types.contains("M3") && restrictions.repairSeats().contains(rs.getLong("id")))
+            types.add("M3");
           if (occupied.contains(rs.getLong("id"))) types.add("M1");
           if (!rs.getBoolean("enabled")) types.add("DISABLED");
           return new Availability(
@@ -297,6 +307,7 @@ class ResourceService {
   }
 
   List<Reservation> mine(User actor, int page, int pageSize, String statusGroup) {
+    require(actor, "STUDENT");
     long offset = pageOffset(page, pageSize);
     if (statusGroup != null && !List.of("current", "history").contains(statusGroup))
       throw ApiError.bad("预约记录分类应为 current 或 history");
@@ -333,13 +344,14 @@ class ResourceService {
           sweepLocked(initial.classroomId(), requestId);
           db.queryForObject("SELECT id FROM users WHERE id=? FOR UPDATE", Long.class, actor.id());
           User current = user(actor.id());
+          require(current, "STUDENT");
           Seat target = seat(input.seatId());
           Classroom room = room(target.classroomId());
           access(current, room);
           TimeRules.reservation(input.startTime(), input.endTime(), maxHours(), now());
           TimeRules.opening(room, input.startTime(), input.endTime());
           if (!target.enabled()) throw ApiError.conflict("座位已停用");
-          if (!occupancy.restrictionTypes(room.id(), input.startTime(), input.endTime()).isEmpty()
+          if (occupancy.restrictions(room.id(), input.startTime(), input.endTime()).blocks(target.id())
               || occupancy.occupied(target.id(), input.startTime(), input.endTime()))
             throw ApiError.conflict("该座位在所选时段不可预约");
           boolean duplicate =
@@ -403,6 +415,7 @@ class ResourceService {
   }
 
   Object cancel(User actor, long id, String key, String requestId) {
+    require(actor, "STUDENT");
     return writes.mutate(
         actor,
         "reservation.cancel:" + id,
@@ -420,12 +433,14 @@ class ResourceService {
           db.update(
               "UPDATE reservations SET status='CANCELLED',cancel_reason='USER' WHERE id=?", id);
           db.update("DELETE FROM seat_slots WHERE reservation_id=?", id);
+          reminders.stop(id);
           writes.audit(actor.id(), "RESERVATION_CANCELLED", "reservation", id, requestId);
           return reservation(id);
         });
   }
 
   Object checkIn(User actor, long id, String code, String key, String requestId) {
+    require(actor, "STUDENT");
     if (code == null || !code.matches("[0-9]{6}")) throw ApiError.bad("签到码必须为六位数字");
     Object result =
         writes.mutate(
@@ -442,14 +457,8 @@ class ResourceService {
               if (!current.status().equals("PENDING")) throw ApiError.conflict("当前预约不能签到");
               if (!TimeRules.canCheckIn(current.startTime().toInstant(), now()))
                 throw ApiError.conflict("签到时间为预约开始前后各 15 分钟，截止时刻不可签到");
-              if (db.queryForObject(
-                  "SELECT EXISTS(SELECT 1 FROM restrictions WHERE classroom_id=? AND"
-                      + " source_type='M3' AND active AND start_time<=? AND (end_time IS NULL OR"
-                      + " end_time>?))",
-                  Boolean.class,
-                  current.classroomId(),
-                  stamp(now()),
-                  stamp(now()))) throw ApiError.conflict("教室维修期间不能签到");
+              if (occupancy.underRepair(current.classroomId(), current.seatId(), now()))
+                throw ApiError.conflict("该座位维修期间不能签到");
               var attempts =
                   db.queryForList(
                       "SELECT failures,last_attempt FROM check_in_attempts WHERE reservation_id=?",
@@ -484,6 +493,7 @@ class ResourceService {
                   stamp(now()),
                   id);
               db.update("DELETE FROM check_in_attempts WHERE reservation_id=?", id);
+              reminders.stop(id);
               writes.audit(actor.id(), "RESERVATION_CHECKED_IN", "reservation", id, requestId);
               return reservation(id);
             });
@@ -520,11 +530,12 @@ class ResourceService {
   }
 
   List<Map<String, Object>> notifications(User actor, int page, int pageSize) {
+    require(actor, "STUDENT");
     long offset = pageOffset(page, pageSize);
     return db.query(
         "SELECT n.*,s.label,c.name FROM reservation_notifications n"
             + " JOIN reservations r ON r.id=n.reservation_id JOIN seats s ON s.id=r.seat_id"
-            + " JOIN classrooms c ON c.id=s.classroom_id WHERE n.user_id=?"
+            + " JOIN classrooms c ON c.id=s.classroom_id WHERE n.user_id=? AND r.status<>'CANCELLED'"
             + " AND n.type IN ('STARTING_SOON','CHECK_IN_REMINDER','NO_SHOW_CANCELLED')"
             + " ORDER BY n.created_at DESC,n.id DESC LIMIT ? OFFSET ?",
         (rs, n) ->
@@ -577,19 +588,15 @@ class ResourceService {
     if (!reservation.status().equals("PENDING")
         || reservation.checkInDeadline().toInstant().isAfter(now())) return;
     boolean maintenance =
-        db.queryForObject(
-            "SELECT EXISTS(SELECT 1 FROM restrictions WHERE classroom_id=? AND source_type='M3' AND"
-                + " active AND start_time<=? AND (end_time IS NULL OR end_time>?))",
-            Boolean.class,
-            reservation.classroomId(),
-            stamp(reservation.checkInDeadline()),
-            stamp(reservation.checkInDeadline()));
+        occupancy.underRepair(reservation.classroomId(), reservation.seatId(),
+            reservation.checkInDeadline().toInstant());
     db.update(
         "UPDATE reservations SET status=?,cancel_reason=? WHERE id=? AND status='PENDING'",
         maintenance ? "CANCELLED" : "NO_SHOW",
         maintenance ? "MAINTENANCE" : "NO_SHOW",
         reservation.id());
     db.update("DELETE FROM seat_slots WHERE reservation_id=?", reservation.id());
+    if (maintenance) reminders.stop(reservation.id());
     if (!maintenance) {
       db.update(
           "INSERT INTO violations(user_id,reservation_id,reason,created_at) SELECT"
@@ -612,6 +619,7 @@ class ResourceService {
   }
 
   List<Map<String, Object>> violations(User actor, int page, int pageSize) {
+    require(actor, "STUDENT");
     long pageOffset = pageOffset(page, pageSize);
     return db.query(
         "SELECT id,reservation_id,reason,created_at FROM violations WHERE user_id=? ORDER BY"
@@ -632,12 +640,14 @@ class ResourceService {
   }
 
   List<Notification> scheduledNotifications(User actor, int page, int pageSize) {
+    require(actor, "STUDENT");
     long pageOffset = pageOffset(page, pageSize);
     return db.query(
-        "SELECT id,reservation_id,type,scheduled_at,status,delivered_at FROM"
-            + " reservation_notifications WHERE user_id=?"
-            + " AND type IN ('PRE_START_REMINDER','NO_SHOW_WARNING','CANCELLED_NOTICE')"
-            + " ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?",
+        "SELECT n.id,n.reservation_id,n.type,n.scheduled_at,n.status,n.delivered_at"
+            + " FROM reservation_notifications n JOIN reservations r ON r.id=n.reservation_id"
+            + " WHERE n.user_id=? AND r.status<>'CANCELLED'"
+            + " AND n.type IN ('PRE_START_REMINDER','NO_SHOW_WARNING','CANCELLED_NOTICE')"
+            + " ORDER BY n.created_at DESC,n.id DESC LIMIT ? OFFSET ?",
         (rs, n) ->
             new Notification(
                 rs.getLong("id"),

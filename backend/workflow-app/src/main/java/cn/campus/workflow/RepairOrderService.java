@@ -42,12 +42,21 @@ class RepairOrderService {
   }
 
   Result createRepair(User user, String key, RepairInput input, String requestId) {
+    if (!user.has("STUDENT")) throw ApiException.forbidden();
     Result replay = writes.replay(user, "M3:create", key, input);
     if (replay != null) return replay;
     if (input.classroomId() == null || input.classroomId() <= 0) throw ApiException.bad("请选择教室");
     Classroom room = resource.classroom(input.classroomId(), requestId);
     Rules.classroomAccess(user, room);
     String description = Rules.text(input.description(), 2000, true);
+    String seatLabel =
+        input.seatId() == null
+            ? null
+            : resource.repairSeats(room.id(), requestId).stream()
+                .filter(seat -> seat.id() == input.seatId())
+                .findFirst()
+                .orElseThrow(() -> ApiException.bad("请选择该教室的有效座位"))
+                .label();
     OffsetDateTime createdAt = OffsetDateTime.now(clock);
     return writes.write(
         user,
@@ -61,12 +70,14 @@ class RepairOrderService {
               repo.jdbc()
                   .queryForObject(
                       """
-                      INSERT INTO repair_orders(classroom_id,classroom_name,reporter_id,reporter_name,description,status,created_at,repair_deadline)
-                      VALUES(?,?,?,?,?,'REPORTED',?,?) RETURNING id
+                      INSERT INTO repair_orders(classroom_id,classroom_name,seat_id,seat_label,reporter_id,reporter_name,description,status,created_at,repair_deadline)
+                      VALUES(?,?,?,?,?,?,?,'REPORTED',?,?) RETURNING id
                       """,
                       Long.class,
                       room.id(),
                       room.name(),
+                      input.seatId(),
+                      seatLabel,
                       user.id(),
                       user.displayName(),
                       description,
@@ -137,6 +148,8 @@ class RepairOrderService {
   Result repairAction(
       User user, long id, String action, String key, Object input, String requestId) {
     if (action.equals("accept") || action.equals("return")) Rules.admin(user);
+    if ((action.equals("start") || action.equals("complete")) && !user.has("TECHNICIAN"))
+      throw ApiException.forbidden();
     String requestAction = "M3:" + id + ":" + action;
     Object signatureInput = input == null ? Map.of() : input;
     Result replay = writes.replay(user, requestAction, key, signatureInput);
@@ -162,8 +175,7 @@ class RepairOrderService {
           String current = string(row, "status");
           if (action.equals("start") || action.equals("complete")) {
             Object technician = row.get("technician_id");
-            if (!user.has("TECHNICIAN")
-                || technician == null
+            if (technician == null
                 || ((Number) technician).longValue() != user.id()) throw ApiException.forbidden();
           }
           switch (action) {

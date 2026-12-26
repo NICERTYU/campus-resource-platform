@@ -9,7 +9,13 @@ async function login(page: Page, username: string) {
   await page.getByPlaceholder('请输入账号').fill(username)
   await page.getByPlaceholder('请输入密码').fill('Campus123!')
   await page.getByRole('button', { name: '登录平台' }).click()
-  await expect(page).toHaveURL(/\/seats$/)
+  await expect(page).toHaveURL(
+    username === 'technician'
+      ? /\/repairs$/
+      : username === 'applicant'
+        ? /\/applications$/
+        : /\/seats$/,
+  )
 }
 async function selectRoom(page: Page, name: string, dialog = false) {
   const root = dialog ? page.getByRole('dialog') : page.locator('.search-form')
@@ -180,6 +186,38 @@ test('M2退回补充、重提、终审退回初审及完整审批历史', async 
   await expect(page.getByRole('dialog')).toContainText('请初审再次核实')
 })
 
+test('单座报修只暂停故障座位，维修人员不能上报或进入预约页', async ({ page }) => {
+  const room = await createRoom(page)
+  const description = room + ' 单座故障'
+  await login(page, 'student')
+  await page.goto('/repairs')
+  await page.getByRole('button', { name: '上报故障' }).click()
+  await selectRoom(page, `${room} · 验收楼`, true)
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByRole('button', { name: '提交报修' })).toBeDisabled()
+  await dialog.locator('.el-select').last().click()
+  await page.locator('.el-select-dropdown:visible').getByText('A01', { exact: true }).click()
+  await dialog.locator('textarea').fill(description)
+  await dialog.getByRole('button', { name: '提交报修' }).click()
+  await expect(repair(page, description)).toContainText('座位 A01')
+  await login(page, 'admin')
+  await page.goto('/repairs')
+  await repairAction(page, description, '派单', '确认分派维修人员')
+  await expect(repair(page, description)).toContainText('已派单')
+  await login(page, 'technician')
+  await expect(page.getByRole('button', { name: '上报故障' })).toHaveCount(0)
+  await expect(page.locator('nav a')).toHaveCount(1)
+  await page.goto('/bookings')
+  await expect(page).toHaveURL(/\/repairs$/)
+  await repairAction(page, description, '开始维修', '确认开始维修')
+  await expect(repair(page, description)).toContainText('维修中')
+  await login(page, 'student')
+  await selectRoom(page, `${room} · 验收楼`)
+  await page.getByRole('button', { name: '查询座位' }).click()
+  await expect(page.locator('button.seat').filter({ hasText: 'A01' })).toBeDisabled()
+  await expect(page.locator('button.seat').filter({ hasText: 'A02' })).toBeEnabled()
+})
+
 test('学生报修、管理员派单、维修完工和返修验收恢复', async ({ page }) => {
   const room = await createRoom(page)
   const description = `${room} 插座无法供电，请检查`
@@ -187,6 +225,7 @@ test('学生报修、管理员派单、维修完工和返修验收恢复', async
   await page.goto('/repairs')
   await page.getByRole('button', { name: '上报故障' }).click()
   await selectRoom(page, `${room} · 验收楼`, true)
+  await page.getByRole('dialog').getByText('整间教室', { exact: true }).click()
   await page
     .getByRole('dialog')
     .getByPlaceholder('说明具体位置、故障现象和影响，便于维修人员处理')

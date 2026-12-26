@@ -1576,6 +1576,58 @@ class ResourceIntegrationTest {
     assertEquals(0, db.queryForObject("SELECT count(*) FROM violations", Integer.class));
   }
 
+  private void maintenanceAt(int minute, long order, Long seat, boolean active) {
+    TIME.set(from().plusMinutes(minute).toInstant());
+    restrictions.restriction(
+        "M3",
+        order,
+        new RestrictionInput(
+            active ? 1 : 2, active, 1, from(), null, user("admin").id(), "m3-" + order, null, seat));
+  }
+
+  private double maintenanceSeatHours() {
+    var day = from().toLocalDate();
+    return app.getBean(ReservationStatistics.class)
+        .report(auth("admin"), day, day, 1L).rows().getFirst().maintenanceSeatHours();
+  }
+
+  @Test
+  void singleSeatRepairDoesNotChargeAnEntireClassroom() {
+    maintenanceAt(0, 951, 1L, true);
+    TIME.set(from().plusHours(2).toInstant());
+    assertEquals(2.0, maintenanceSeatHours(), 0.0001);
+    maintenanceAt(120, 951, 1L, false);
+    TIME.set(from().plusHours(4).toInstant());
+    assertEquals(2.0, maintenanceSeatHours(), 0.0001);
+  }
+
+  @Test
+  void maintenanceUnionsPerSeatAndCountsRoomTimeOnlyOnce() {
+    maintenanceAt(0, 951, 1L, true);
+    maintenanceAt(30, 952, 1L, true);
+    maintenanceAt(30, 953, 2L, true);
+    maintenanceAt(60, 951, 1L, false);
+    maintenanceAt(60, 954, null, true);
+    maintenanceAt(90, 952, 1L, false);
+    maintenanceAt(120, 954, null, false);
+    maintenanceAt(150, 953, 2L, false);
+    // 10-11: 1 + 0.5 seat-hours. 11-12: all 24. 12-12:30: seat 2 alone.
+    assertEquals(26.0, maintenanceSeatHours(), 0.0001);
+    var stats = app.getBean(ReservationStatistics.class);
+    var room = stats.seats(auth("admin"), 1L, from(), from().plusHours(3)).getFirst();
+    assertEquals(2.5, room.maintenanceHours(), 0.0001);
+  }
+
+  @Test
+  void maintenanceClipsToOpeningAndUsesCurrentEnabledCapacity() {
+    maintenanceAt(-180, 951, 1L, true);
+    maintenanceAt(-60, 951, 1L, false);
+    // The classroom opens at 08:00. Only the second hour of 07:00-09:00 counts.
+    assertEquals(1.0, maintenanceSeatHours(), 0.0001);
+    service.updateSeat(user("admin"), 1, new SeatInput("01", true, false), null, "disable");
+    assertEquals(0.0, maintenanceSeatHours(), 0.0001);
+  }
+
   @Test
   void operationalStatisticsUseFullCountsClippedHoursAndMergedMaintenance() {
     var first = (Reservation) service.reserve(user("student"), booking(1), null, "m1-book");

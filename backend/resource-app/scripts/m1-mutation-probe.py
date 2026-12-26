@@ -16,9 +16,12 @@ cases = [
      "startAndDeadlineAreExclusiveForLateScans", "expected: <SKIPPED> but was: <SENT>"),
     ("ReservationEmailDispatcher", "if (claim.attempt() >= 3)", "if (claim.attempt() >= 2)",
      "emailFailureStopsAtThreeAttemptsAndPreservesInbox", "expected: <3> but was: <2>"),
-    ("ReservationStatistics", "hours(merge(maintenance), openings)", "hours(maintenance, openings)",
+    ("ReservationStatistics", "var room = merge(wholeRoom);", "var room = wholeRoom;",
      "operationalStatisticsUseFullCountsClippedHoursAndMergedMaintenance",
      "expected: <36.0> but was: <48.0>"),
+    ("ReservationStatistics", "if (seatId == null) wholeRoom.add(span);",
+     "if (seatId == null || enabled) wholeRoom.add(span);",
+     "singleSeatRepairDoesNotChargeAnEntireClassroom", "expected: <2.0> but was: <48.0>"),
 ]
 tests = "ResourceIntegrationTest#" + "+".join(case[3] for case in cases)
 output = backend / "resource-app/target"

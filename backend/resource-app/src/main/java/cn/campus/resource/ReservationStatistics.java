@@ -141,22 +141,31 @@ class ReservationStatistics {
               Timestamp.from(to),
               Timestamp.from(from),
               Timestamp.from(now));
-      var maintenance =
-          db.query(
-              "SELECT start_time,LEAST(COALESCE(released_at,?),?) finish FROM restrictions"
-                  + " WHERE classroom_id=? AND source_type='M3' AND start_time<?"
-                  + " AND COALESCE(released_at,?)>? ORDER BY start_time",
-              (rs, n) -> new Span(rs.getTimestamp(1).toInstant(), rs.getTimestamp(2).toInstant()),
-              Timestamp.from(now),
-              Timestamp.from(now),
-              id,
-              Timestamp.from(to),
-              Timestamp.from(now),
-              Timestamp.from(from));
+      var repairs = new Maintenance();
+      db.query(
+          """
+          SELECT r.start_time, LEAST(COALESCE(r.released_at, ?), ?) AS finish,
+                 r.seat_id, s.enabled
+          FROM restrictions r
+          LEFT JOIN seats s ON s.id = r.seat_id AND s.classroom_id = r.classroom_id
+          WHERE r.classroom_id = ? AND r.source_type = 'M3' AND r.start_time < ?
+            AND COALESCE(r.released_at, ?) > ?
+          """,
+          rs -> {
+            var span = new Span(rs.getTimestamp("start_time").toInstant(),
+                rs.getTimestamp("finish").toInstant());
+            repairs.add(span, rs.getObject("seat_id", Long.class), rs.getBoolean("enabled"));
+          },
+          Timestamp.from(now),
+          Timestamp.from(now),
+          id,
+          Timestamp.from(to),
+          Timestamp.from(now),
+          Timestamp.from(from));
       double capacityHours = hours(openings, List.of(new Span(from, to))) * capacity;
       double usedHours = capacity == 0 ? 0 : hours(used, openings);
       double bookedHours = capacity == 0 ? 0 : hours(booked, openings);
-      double maintenanceHours = hours(merge(maintenance), openings);
+      double maintenanceHours = hours(merge(repairs.all), openings);
       var row = new Row(
               id,
               room.get("name").toString(),
@@ -166,11 +175,36 @@ class ReservationStatistics {
               number(counts, "maintenance"),
               bookedHours,
               capacityHours,
-              maintenanceHours * capacity,
+              repairs.seatHours(capacity, openings),
               capacityHours == 0 ? null : bookedHours / capacityHours);
       rows.add(new Metrics(row, capacity, usedHours, maintenanceHours));
     }
     return rows;
+  }
+
+  private static final class Maintenance {
+    final List<Span> all = new ArrayList<>();
+    final List<Span> wholeRoom = new ArrayList<>();
+    final Map<Long, List<Span>> bySeat = new HashMap<>();
+
+    void add(Span span, Long seatId, boolean enabled) {
+      all.add(span);
+      if (seatId == null) wholeRoom.add(span);
+      else if (enabled) bySeat.computeIfAbsent(seatId, key -> new ArrayList<>()).add(span);
+    }
+
+    double seatHours(long capacity, List<Span> openings) {
+      if (capacity == 0) return 0;
+      // Only seats with individual repairs need their own union with room-wide intervals.
+      var room = merge(wholeRoom);
+      double total = hours(room, openings) * (capacity - bySeat.size());
+      for (var spans : bySeat.values()) {
+        var combined = new ArrayList<>(room);
+        combined.addAll(spans);
+        total += hours(merge(combined), openings);
+      }
+      return total;
+    }
   }
 
   private static long number(Map<String, Object> values, String name) {

@@ -70,6 +70,7 @@ describe('M1 administrator statistics', () => {
     expect(wrapper.find('[data-testid="statistics-summary"]').text()).toContain('预约数量10')
     expect(wrapper.text()).toContain('50.0%')
     expect(wrapper.text()).toContain('2.0 座位小时')
+    expect(wrapper.text()).toContain('维修影响按座位累计')
     expect(wrapper.text()).toContain('不能当作实际到场率')
     expect(wrapper.text()).toContain('2026-11-01 至 2026-11-07')
   })

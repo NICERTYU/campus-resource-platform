@@ -270,7 +270,7 @@ onMounted(load)
         <div>
           <h3>座位使用统计</h3>
           <p class="muted">
-            最多查询31天。使用率为已签到预约时长占开放座位总时长的比例。维修时长按教室计算，重叠时段只计一次。
+            最多查询31天。使用率为已签到预约时长占开放座位总时长的比例。维修时长按教室计算，多个座位同时维修只计一次时长。
           </p>
         </div>
         <el-button type="primary" :loading="statisticsLoading" @click="loadStatistics"

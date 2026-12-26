@@ -5,6 +5,8 @@ import { useAuth } from '../stores/auth'
 
 // Test real route guards without loading page widgets; UI and browser tests cover the real pages.
 vi.mock('../pages/Seats.vue', () => ({ default: { render: () => null } }))
+vi.mock('../pages/Repairs.vue', () => ({ default: { render: () => null } }))
+vi.mock('../pages/Applications.vue', () => ({ default: { render: () => null } }))
 vi.mock('../pages/Accounts.vue', () => ({ default: { render: () => null } }))
 vi.mock('../pages/Statistics.vue', () => ({ default: { render: () => null } }))
 vi.mock('../pages/Login.vue', () => ({ default: { render: () => null } }))
@@ -36,6 +38,27 @@ describe('registration and account route access', () => {
     await router.push('/admin/statistics')
     expect(router.currentRoute.value.path).toBe('/seats')
     await router.push('/register')
+    expect(router.currentRoute.value.path).toBe('/seats')
+  })
+  it('routes technicians and applicants away from student pages', async () => {
+    const auth = useAuth()
+    auth.user = {
+      id: 3,
+      username: 'tech',
+      displayName: '维修员',
+      department: '',
+      roles: ['TECHNICIAN'],
+    }
+    for (const path of ['/login', '/bookings', '/seats', '/admin', '/applications']) {
+      await router.push(path)
+      expect(router.currentRoute.value.path).toBe('/repairs')
+    }
+    auth.user.roles = ['APPLICANT']
+    await router.push('/seats')
+    await router.push('/repairs')
+    expect(router.currentRoute.value.path).toBe('/applications')
+    auth.user.roles = ['TECHNICIAN', 'STUDENT']
+    await router.push('/seats')
     expect(router.currentRoute.value.path).toBe('/seats')
   })
   it('allows administrators to open the dedicated account page', async () => {

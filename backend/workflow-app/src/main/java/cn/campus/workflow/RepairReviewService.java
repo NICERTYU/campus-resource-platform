@@ -27,6 +27,7 @@ class RepairReviewService {
   }
 
   Result submit(User user, long id, RepairReviewInput input, String suppliedKey, String requestId) {
+    if (!user.has("STUDENT")) throw ApiException.forbidden();
     int rating;
     try {
       if (input.rating() == null) throw ApiException.bad("请选择评分");
@@ -75,7 +76,8 @@ class RepairReviewService {
   RepairReview get(User user, long id) {
     var rows = repo.jdbc().queryForList("SELECT reporter_id FROM repair_orders WHERE id=?", id);
     if (rows.isEmpty()) throw new ApiException(404, "NOT_FOUND", "工单不存在");
-    if (!user.has("ADMIN") && number(rows.getFirst(), "reporter_id") != user.id())
+    if (!user.has("ADMIN")
+        && (!user.has("STUDENT") || number(rows.getFirst(), "reporter_id") != user.id()))
       throw ApiException.forbidden();
     return find(id);
   }

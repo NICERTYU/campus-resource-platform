@@ -46,7 +46,7 @@ export function statusType(status: string): 'success' | 'warning' | 'info' | 'da
 export const reasonLabel: Record<string, string> = {
   USER: '用户取消',
   NO_SHOW: '未在签到窗口内到场签到',
-  MAINTENANCE: '教室维修取消（不计违约）',
+  MAINTENANCE: '维修取消（不计违约）',
 }
 export const actionLabel: Record<string, string> = {
   'account.register': '注册学生账号',

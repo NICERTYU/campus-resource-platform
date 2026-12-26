@@ -41,6 +41,12 @@ class InternalController {
     return service.room(id);
   }
 
+  @GetMapping("/classrooms/{id}/repair-seats")
+  List<RepairSeat> repairSeats(@PathVariable long id, HttpServletRequest request) {
+    verify(request);
+    return service.repairSeats(id);
+  }
+
   @GetMapping("/users")
   List<User> users(HttpServletRequest request, @RequestParam(required = false) String role) {
     verify(request);

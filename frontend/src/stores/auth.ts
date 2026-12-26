@@ -7,6 +7,13 @@ export const useAuth = defineStore('auth', () => {
   const initialized = ref(false)
   const isAdmin = computed(() => user.value?.roles.includes('ADMIN') ?? false)
   const has = (role: Role) => user.value?.roles.includes(role) ?? false
+  const canRepair = computed(() => has('STUDENT') || has('TECHNICIAN') || isAdmin.value)
+  const home = computed(() => {
+    if (has('STUDENT')) return '/seats'
+    if (isAdmin.value) return '/admin'
+    if (has('TECHNICIAN')) return '/repairs'
+    return '/applications'
+  })
   async function initialize() {
     if (initialized.value) return
     await refreshCsrf()
@@ -28,5 +35,5 @@ export const useAuth = defineStore('auth', () => {
     await write('/auth/logout')
     user.value = null
   }
-  return { user, initialized, isAdmin, has, initialize, login, logout }
+  return { user, initialized, isAdmin, canRepair, home, has, initialize, login, logout }
 })

@@ -119,6 +119,19 @@ class WorkflowIntegrationTest {
   }
 
   @Test
+  void repairScopeIsValidatedAndIncludedInTheRequestKey() throws Exception {
+    var body = Map.of("classroomId", 1, "description", "灯坏了", "seatId", 7);
+    var response = call("POST", "/repair-orders", body, "student", "seat-key", true);
+    assertEquals(201, response.statusCode());
+    assertEquals("A07", parse(response).path("seatLabel").asText());
+    assertEquals(response.body(), call("POST", "/repair-orders", body, "student", "seat-key", true).body());
+    assertEquals(409, call("POST", "/repair-orders",
+        Map.of("classroomId", 1, "description", "灯坏了"), "student", "seat-key", true).statusCode());
+    assertEquals(400, call("POST", "/repair-orders",
+        Map.of("classroomId", 1, "description", "灯坏了", "seatId", 9), "student", null, true).statusCode());
+  }
+
+  @Test
   void identityAndCsrfAreVerifiedForEveryWriteAndRecordsAreScoped() throws Exception {
     assertEquals(401, call("GET", "/repair-orders", null, null, null, false).statusCode());
     assertEquals(
@@ -145,6 +158,9 @@ class WorkflowIntegrationTest {
                 null,
                 true)
             .statusCode());
+    for (String role : java.util.List.of("tech", "admin", "applicant"))
+      assertEquals(403, call("POST", "/repair-orders",
+          Map.of("classroomId", 1, "description", "灯坏了"), role, null, true).statusCode());
     var reported =
         call(
             "POST",
@@ -1516,6 +1532,8 @@ class WorkflowIntegrationTest {
           return;
         }
         respond(exchange, 200, user);
+      } else if (path.equals("/internal/v1/classrooms/1/repair-seats")) {
+        respond(exchange, 200, java.util.List.of(Map.of("id", 7, "label", "A07")));
       } else if (path.contains("/classrooms/")) {
         long id = Long.parseLong(path.substring(path.lastIndexOf('/') + 1));
         respond(

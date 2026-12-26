@@ -33,6 +33,17 @@ class ReservationNotifications {
     db.update(PLAN + " AND r.id=?", Timestamp.from(clock.instant()), reservationId);
   }
 
+  // The reservation transition and withdrawal of outstanding reminders commit together.
+  void stop(long reservationId) {
+    db.update("""
+        UPDATE reservation_notifications
+        SET status=CASE WHEN status='PENDING' THEN 'SKIPPED' ELSE status END,
+            email_status=CASE WHEN email_status='QUEUED' THEN 'SKIPPED' ELSE email_status END,
+            email_next_at=CASE WHEN email_status='QUEUED' THEN NULL ELSE email_next_at END
+        WHERE reservation_id=? AND (status='PENDING' OR email_status='QUEUED')
+        """, reservationId);
+  }
+
   void noShow(long reservationId) {
     var now = Timestamp.from(clock.instant());
     db.update("""

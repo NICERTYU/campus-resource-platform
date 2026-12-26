@@ -1,5 +1,6 @@
 package cn.campus.workflow;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import java.time.OffsetDateTime;
 import java.util.List;
 
@@ -26,7 +27,13 @@ final class Model {
   record ApplicationInput(
       Long classroomId, OffsetDateTime startTime, OffsetDateTime endTime, String purpose) {}
 
-  record RepairInput(Long classroomId, String description) {}
+  record RepairSeat(long id, String label) {}
+
+  // Omit absent seatId from the serialized idempotency signature of legacy room reports.
+  record RepairInput(
+      Long classroomId,
+      String description,
+      @JsonInclude(JsonInclude.Include.NON_NULL) Long seatId) {}
 
   record CommentInput(String comment) {}
 
@@ -86,6 +93,8 @@ final class Model {
       long id,
       long classroomId,
       String classroomName,
+      Long seatId,
+      String seatLabel,
       long reporterId,
       String reporterName,
       Long technicianId,
@@ -122,7 +131,8 @@ final class Model {
       OffsetDateTime endTime,
       long actorId,
       String requestId,
-      Boolean systemRelease) {}
+      Boolean systemRelease,
+      Long seatId) {}
 
   record RestrictionAck(long version, boolean active, boolean applied) {}
 
@@ -148,6 +158,7 @@ final class Model {
       long version,
       boolean active,
       long classroomId,
+      Long seatId,
       OffsetDateTime start,
       OffsetDateTime end,
       long actorId,

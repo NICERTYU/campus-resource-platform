@@ -34,14 +34,33 @@ class ClassroomOccupancy {
         .isEmpty()) throw ApiError.missing();
   }
 
-  List<String> restrictionTypes(long room, OffsetDateTime start, OffsetDateTime end) {
-    return db.queryForList(
-        "SELECT DISTINCT source_type FROM restrictions WHERE classroom_id=? AND active AND"
+  record Restrictions(List<String> roomTypes, Set<Long> repairSeats) {
+    boolean blocks(long seatId) {
+      return !roomTypes.isEmpty() || repairSeats.contains(seatId);
+    }
+  }
+
+  Restrictions restrictions(long room, OffsetDateTime start, OffsetDateTime end) {
+    var roomTypes = new java.util.ArrayList<String>();
+    var repairSeats = new HashSet<Long>();
+    db.query(
+        "SELECT DISTINCT source_type,seat_id FROM restrictions WHERE classroom_id=? AND active AND"
             + " start_time<? AND (end_time IS NULL OR end_time>?) ORDER BY source_type",
-        String.class,
-        room,
-        stamp(end),
-        stamp(start));
+        rs -> {
+          Long seatId = rs.getObject("seat_id", Long.class);
+          if (seatId == null) roomTypes.add(rs.getString("source_type"));
+          else repairSeats.add(seatId);
+        },
+        room, stamp(end), stamp(start));
+    return new Restrictions(roomTypes, repairSeats);
+  }
+
+  boolean underRepair(long room, long seat, Instant at) {
+    return db.queryForObject(
+        "SELECT EXISTS(SELECT 1 FROM restrictions WHERE classroom_id=? AND source_type='M3'"
+            + " AND (seat_id IS NULL OR seat_id=?) AND active AND start_time<=?"
+            + " AND (end_time IS NULL OR end_time>?))",
+        Boolean.class, room, seat, stamp(at), stamp(at));
   }
 
   boolean occupied(long seat, OffsetDateTime start, OffsetDateTime end) {

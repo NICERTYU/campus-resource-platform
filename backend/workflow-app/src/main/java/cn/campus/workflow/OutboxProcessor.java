@@ -111,6 +111,7 @@ class OutboxProcessor {
                   number(row, "version"),
                   (Boolean) row.get("active"),
                   number(row, "classroom_id"),
+                  (Long) row.get("seat_id"),
                   time(row, "start_time"),
                   time(row, "end_time"),
                   number(row, "actor_id"),

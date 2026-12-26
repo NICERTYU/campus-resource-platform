@@ -70,8 +70,8 @@ class WorkflowRepository {
         "SELECT * FROM repair_orders WHERE reporter_id=? OR technician_id=? ORDER BY id DESC LIMIT"
             + " ? OFFSET ?",
         this::repair,
-        user.id(),
-        user.id(),
+        user.has("STUDENT") ? user.id() : null,
+        user.has("TECHNICIAN") ? user.id() : null,
         pageSize,
         offset);
   }
@@ -185,8 +185,8 @@ class WorkflowRepository {
     if (rows.isEmpty()) throw new ApiException(404, "NOT_FOUND", "工单不存在");
     var row = rows.getFirst();
     if (!user.has("ADMIN")
-        && number(row, "reporter_id") != user.id()
-        && !java.util.Objects.equals(row.get("technician_id"), user.id()))
+        && !(user.has("STUDENT") && number(row, "reporter_id") == user.id())
+        && !(user.has("TECHNICIAN") && java.util.Objects.equals(row.get("technician_id"), user.id())))
       throw ApiException.forbidden();
     return db.query(
         "SELECT * FROM repair_history WHERE repair_id=? ORDER BY id",
@@ -210,6 +210,7 @@ class WorkflowRepository {
       long version,
       boolean active,
       long classroom,
+      Long seatId,
       OffsetDateTime start,
       OffsetDateTime end,
       User user,
@@ -220,8 +221,8 @@ class WorkflowRepository {
       OffsetDateTime dueAt) {
     return db.queryForObject(
         """
-        INSERT INTO outbox(source_type,source_id,version,active,classroom_id,start_time,end_time,
-          actor_id,request_id,action,previous_status,target_status,due_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id
+        INSERT INTO outbox(source_type,source_id,version,active,classroom_id,seat_id,start_time,end_time,
+          actor_id,request_id,action,previous_status,target_status,due_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id
         """,
         Long.class,
         type,
@@ -229,6 +230,7 @@ class WorkflowRepository {
         version,
         active,
         classroom,
+        seatId,
         start,
         end,
         user.id(),
@@ -265,6 +267,8 @@ class WorkflowRepository {
         r.getLong("id"),
         r.getLong("classroom_id"),
         r.getString("classroom_name"),
+        r.getObject("seat_id", Long.class),
+        r.getString("seat_label"),
         r.getLong("reporter_id"),
         r.getString("reporter_name"),
         r.getObject("technician_id", Long.class),

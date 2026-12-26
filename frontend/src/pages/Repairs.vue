@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import PageHeading from '../components/PageHeading.vue'
 import PagePager from '../components/PagePager.vue'
@@ -102,6 +102,11 @@ const auth = useAuth(),
   error = ref(''),
   createOpen = ref(false),
   roomId = ref<number>(),
+  scope = ref<'seat' | 'room'>('seat'),
+  seats = ref<{ id: number; label: string }[]>([]),
+  seatId = ref<number>(),
+  loadingSeats = ref(false),
+  seatError = ref(''),
   description = ref(''),
   action = ref<{ record: Repair; type: string } | null>(null),
   text = ref(''),
@@ -126,7 +131,35 @@ async function load(silent = false, target = pager.page) {
     if (generation === loadGeneration) loading.value = false
   }
 }
+watch([createOpen, roomId], async ([open, room], _, onCleanup) => {
+  seatId.value = undefined
+  scope.value = 'seat'
+  seats.value = []
+  seatError.value = ''
+  loadingSeats.value = false
+  if (!open || !room || !auth.has('STUDENT')) return
+  let active = true
+  onCleanup(() => {
+    active = false
+  })
+  loadingSeats.value = true
+  try {
+    const options = await request<{ id: number; label: string }[]>(
+      `/classrooms/${room}/repair-seats`,
+    )
+    if (active) seats.value = options
+  } catch (e) {
+    if (active) seatError.value = errorMessage(e)
+  } finally {
+    if (active) loadingSeats.value = false
+  }
+})
 async function create() {
+  if (!auth.has('STUDENT') || saving.value) return
+  if (scope.value === 'seat' && !seats.value.some((seat) => seat.id === seatId.value)) {
+    ElMessage.warning('请选择故障座位')
+    return
+  }
   if (!roomId.value || description.value.trim().length < 2) {
     ElMessage.warning('请选择教室并描述故障（至少2字）')
     return
@@ -135,6 +168,7 @@ async function create() {
   try {
     await write('/repair-orders', {
       classroomId: roomId.value,
+      seatId: scope.value === 'seat' ? seatId.value : null,
       description: description.value.trim(),
     })
     createOpen.value = false
@@ -206,8 +240,10 @@ onMounted(async () => {
   await load()
   await loadEscalations()
   try {
-    rooms.value = await request<Classroom[]>('/classrooms')
-    roomId.value = rooms.value[0]?.id
+    if (auth.has('STUDENT')) {
+      rooms.value = await request<Classroom[]>('/classrooms')
+      roomId.value = rooms.value[0]?.id
+    }
     if (auth.isAdmin)
       technicians.value = (await request<User[]>('/admin/users?role=TECHNICIAN')).filter((u) =>
         u.roles.includes('TECHNICIAN'),
@@ -228,18 +264,20 @@ onUnmounted(() => clearInterval(poll))
     title="一起，让校园更好用。"
     :description="
       auth.isAdmin
-        ? '派单、跟进与验收。维修中的教室会自动暂停座位预约。'
+        ? '派单、跟进与验收。请核对每张工单的维修范围。'
         : auth.has('TECHNICIAN')
           ? '查看分派给你的工单，更新维修进度并提交完工。'
           : '遇到空间故障？告诉我们，让问题尽快得到处理。'
     "
     ><el-button @click="refresh" :loading="loading">刷新</el-button
-    ><el-button type="primary" @click="createOpen = true">＋ 上报故障</el-button></PageHeading
+    ><el-button v-if="auth.has('STUDENT')" type="primary" @click="createOpen = true"
+      >＋ 上报故障</el-button
+    ></PageHeading
   >
   <div class="info-banner">
     <span>⌁</span>
     <p>
-      工单开始维修后整室下架，提交完工后仍保留限制，管理员验收通过后才恢复。<br /><small
+      开始维修后，单座故障只暂停该座位的预约和签到，整室故障会暂停全部座位。管理员验收后解除该工单的限制。<br /><small
         >空间存在其他有效占用或维修时，仍可能无法预约。</small
       >
     </p>
@@ -268,7 +306,7 @@ onUnmounted(() => clearInterval(poll))
       <div class="workflow-top">
         <div>
           <span class="record-number">工单 #{{ r.id }}</span>
-          <h3>{{ r.classroomName }}</h3>
+          <h3>{{ r.classroomName }} · {{ r.seatLabel ? '座位 ' + r.seatLabel : '整间教室' }}</h3>
         </div>
         <StatusTag :status="r.status" />
       </div>
@@ -383,7 +421,11 @@ onUnmounted(() => clearInterval(poll))
       <el-button type="primary" :loading="reviewSaving" @click="submitReview">提交评价</el-button>
     </template>
   </el-dialog>
-  <el-dialog v-model="createOpen" title="上报教室故障" width="500px"
+  <el-dialog
+    v-if="auth.has('STUDENT')"
+    v-model="createOpen"
+    title="上报故障"
+    width="min(500px, 94vw)"
     ><el-form label-position="top"
       ><el-form-item label="故障所在教室"
         ><el-select v-model="roomId"
@@ -392,7 +434,27 @@ onUnmounted(() => clearInterval(poll))
             :key="r.id"
             :value="r.id"
             :label="`${r.name} · ${r.building}`" /></el-select></el-form-item
-      ><el-form-item label="故障描述"
+      ><el-form-item label="故障范围">
+        <el-radio-group v-model="scope">
+          <el-radio value="seat">单个座位</el-radio>
+          <el-radio value="room">整间教室</el-radio>
+        </el-radio-group>
+      </el-form-item>
+      <el-form-item v-if="scope === 'seat'" label="故障座位" :error="seatError">
+        <el-select
+          v-model="seatId"
+          filterable
+          :loading="loadingSeats"
+          placeholder="请选择故障座位"
+          no-data-text="该教室暂无启用座位"
+        >
+          <el-option v-for="seat in seats" :key="seat.id" :value="seat.id" :label="seat.label" />
+        </el-select>
+      </el-form-item>
+      <p v-else class="muted">
+        仅在故障影响整间教室时选择此项。开始维修后，全部座位将暂停预约和签到。
+      </p>
+      <el-form-item label="故障描述"
         ><el-input
           v-model="description"
           type="textarea"
@@ -402,14 +464,24 @@ onUnmounted(() => clearInterval(poll))
           placeholder="说明具体位置、故障现象和影响，便于维修人员处理" /></el-form-item></el-form
     ><template #footer
       ><el-button @click="createOpen = false" :disabled="saving">取消</el-button
-      ><el-button type="primary" :loading="saving" @click="create">提交报修</el-button></template
+      ><el-button
+        type="primary"
+        :disabled="scope === 'seat' && !seatId"
+        :loading="saving"
+        @click="create"
+        >提交报修</el-button
+      ></template
     ></el-dialog
   ><el-dialog
     :model-value="!!action"
     @close="action = null"
     :title="actionName[action?.type ?? '']"
     width="470px"
-    ><p>{{ action?.record.classroomName }} · 工单 #{{ action?.record.id }}</p>
+    ><p>
+      {{ action?.record.classroomName }} · {{ action?.record.seatLabel || '整间教室' }} · 工单 #{{
+        action?.record.id
+      }}
+    </p>
     <el-select v-if="action?.type === 'assign'" v-model="technicianId" placeholder="选择维修人员"
       ><el-option v-for="u in technicians" :key="u.id" :value="u.id" :label="u.displayName"
     /></el-select>
@@ -421,7 +493,9 @@ onUnmounted(() => clearInterval(poll))
       placeholder="填写改派原因"
     />
     <p v-else-if="action?.type === 'start'" class="muted">
-      开始维修后该教室整体暂停预约。已有记录保留，维修期间无法签到。
+      开始维修后，{{
+        action.record.seatLabel ? '仅该座位' : '整间教室的全部座位'
+      }}将暂停预约和签到。已有预约记录会保留。
     </p>
     <el-input
       v-else-if="action?.type !== 'assign'"
